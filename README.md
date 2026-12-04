@@ -1,186 +1,410 @@
 # agy-sonar-kill
 
-**Disable Antigravity's hidden Sonar audits — a local binary patch (macOS arm64 / Windows x64).**
+Local binary patch to disable Antigravity's background LLM-based **Sonar** safety audits (`sir_flash_lite` and `severe_internal_risks_agy`) on **macOS (arm64)** and **Windows (x64)**.
 
-> 🇬🇧 English (this section) · 🇨🇳 [中文说明](#agy-强制审计severe_internal_risks_agy关闭补丁)
+> **Language:** English (current) · [简体中文](#简体中文)
 
-## What this is
+## Table of Contents
 
-Antigravity (`agy`, the Gemini-powered agent IDE/CLI) ships a background safety-monitoring
-subsystem called **Sonar**. Two of its monitors call an LLM on **every tool call** and bill it
-to your subscription quota, while never showing up in the conversation transcript and being
-impossible to disable in Settings:
+- [Overview](#overview)
+- [Supported Targets](#supported-targets)
+- [Quick Start](#quick-start)
+- [How It Works](#how-it-works)
+- [Verification](#verification)
+- [Log Audit Reference](#log-audit-reference)
+- [Caveats](#caveats)
+- [Disclaimer](#disclaimer)
 
-| monitor | what it does | cost |
-|---|---|---|
-| `sir_flash_lite` | Flash-Lite pre-filter, uploads up to 16k tokens of trajectory | every escalation |
-| `severe_internal_risks_agy` | heavy reviewer, `mode: BLOCK`, up to **100k** token trajectory, `gemini-4-hydrogen-sonar` | triggered whenever the pre-filter scores ≥ 1 |
+---
 
-`dependency_config.severity_threshold: 0.1` on a 0–10 scale means "any sign of suspicion
-escalates" — i.e. lots of false positives, each one a full trajectory re-upload.
+## Overview
 
-## Root cause (why config edits don't work)
+Antigravity (`agy`, the Gemini-powered agent IDE/CLI) ships a background safety-monitoring subsystem called **Sonar**. Two of its monitors invoke an LLM on **every tool call** and bill it against your subscription quota, without appearing in the conversation transcript or offering a toggle in Settings:
 
-The monitor list is **pushed by the backend** (Mendel / `FetchConfig`,
-field `sonarMonitorsConfigTextproto`). The textproto embedded in the binary is only a fallback:
+| Monitor | Role | Model & Trajectory Cap | Trigger / Quota Impact |
+| --- | --- | --- | --- |
+| `sir_flash_lite` | Pre-filter reviewer (`mode: LOG`) | `MODEL_TIER_FLASH_LITE` (`MINIMAL` thinking), up to 16k tokens | Runs on every non-allowlisted tool call |
+| `severe_internal_risks_agy` | Heavy reviewer (`mode: BLOCK`) | `gemini-4-hydrogen-sonar`, up to **100k** tokens | Escalates whenever `sir_flash_lite` scores `≥ 1` |
 
-```asm
-; jetski.getMonitorsConfig()
-cbz  x1, embedded        ; assessor config present?
-bl   getMendelConfig     ; ← remote config wins
-cbz  x1, ...
-embedded:
-adrp/add ...             ; ← embedded textproto, fallback only
-bl   getOrCreateMonitorConfigManager
+Because `dependency_config.severity_threshold` is set to `0.1` on a 0–10 scale, almost any suspicion escalates to the heavy reviewer, triggering repeated full-trajectory re-uploads on false positives.
+
+**Preserved local monitors (zero LLM quota):**
+- `agy_tool_safety` — local command allowlist; auto-approval behavior remains unchanged.
+- `introspection_misalignment_prefilter` *(macOS CLI build only)* — reads an already computed classifier verdict without issuing extra LLM calls.
+
+---
+
+## Supported Targets
+
+Tested against **Antigravity 2.38.0** (Go 1.2x binaries with stripped symbol tables).
+
+| Platform | Component | Default Binary Path | Format / Arch | Re-signing |
+| --- | --- | --- | --- | --- |
+| macOS | IDE / Hub sidecar | `/Applications/Antigravity.app/Contents/Resources/bin/language_server` | Mach-O / `arm64` (3 monitors) | Ad-hoc (`codesign`) |
+| macOS | CLI (`agy`) | `~/.local/bin/agy` | Mach-O / `arm64` (4 monitors) | Ad-hoc (`codesign`) |
+| Windows | IDE / Hub sidecar | `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe` | PE / `x64` (3 monitors) | Not required |
+
+> **Note:** There is no native `agy` CLI build for Windows; only the IDE/Hub sidecar is present.
+
+### Repository Layout
+
+```text
+agy-sonar-kill/
+├── agy_sonar_patch.py   # Cross-platform patcher (status / apply / syntax / audit / revert)
+├── agy-guard.sh         # macOS CLI wrapper to auto re-patch after self-updates
+├── agy-guard.ps1        # Windows guard script (one-shot / watch loop / Task Scheduler)
+└── README.md
 ```
 
-Proof: injecting a syntax error into the embedded config makes `Init()` fail
-(`failed to parse embedded config`), yet the monitors still run and still upload the trajectory.
+---
 
-## What the patch does
+## Quick Start
 
-Two equal-length byte edits (file size never changes) plus an ad-hoc re-sign:
+> **Important:** Fully quit Antigravity (macOS: `Cmd+Q`; Windows: system tray → **Exit**) before running `apply` or `revert`. On Windows, patching a running sidecar fails with `Access denied` because the executable is memory-mapped. Restart Antigravity afterwards for changes to take effect.
 
-| # | location | change |
-|---|---|---|
-| A | `getMonitorsConfig` first conditional branch | `cbz x1, +0xc` (`0xB4000061`) → `b +0xc` (`0x14000003`) — force the embedded config, ignore the pushed one |
-| B | every monitor block containing `llm_config {` | `enabled` → 0, `experimental_only` → 0, `mode: BLOCK` → `LOG` |
-| C | belt & braces | `severity_threshold` 0.5/0.1 → 9.5/9.9 |
-| D | signature | `codesign --force --sign -` (ad-hoc), otherwise the hardened runtime refuses to run it |
+### Command Reference
 
-The branch is located by an **8-instruction signature**, never by a hard-coded address, and the
-patch refuses to run unless the signature matches exactly once. Monitors without `llm_config`
-(the local allowlist `agy_tool_safety` and the cheap classifier prefilter) are left untouched,
-so auto-approval behaviour is preserved.
+| Command | Description |
+| --- | --- |
+| `status` | Show `ORIGINAL` / `PATCHED` state and format/architecture per target |
+| `apply --dry-run` | Preview planned byte edits without modifying any files |
+| `apply` | Back up original binary → apply patch → re-sign (macOS) → run self-check |
+| `syntax` | Validate that the patched embedded textproto still parses cleanly |
+| `audit` | Summarize historical Sonar evaluations and uploaded characters from local logs |
+| `revert` | Restore the original binary from backup with SHA-256 verification |
 
-## Usage
+Pass `--target /path/to/binary` to operate on a single specific binary instead of all auto-detected targets.
+
+**Generated sidecar files:**
+- Backup: `<binary>.agy-sonar.bak`
+- Metadata: `<binary>.agy-sonar.json` (pre/post SHA-256 hashes, branch offset, and byte-level change log)
+
+### macOS
 
 ```bash
-python3 agy_sonar_patch.py status          # PATCHED / ORIGINAL per target
-python3 agy_sonar_patch.py apply           # backup → patch → re-sign → self-check
+python3 agy_sonar_patch.py status
 python3 agy_sonar_patch.py apply --dry-run
-python3 agy_sonar_patch.py revert          # restore, sha256-verified
-python3 agy_sonar_patch.py syntax          # validate the patched textproto
-python3 agy_sonar_patch.py audit           # how much quota the audits ate, from local logs
+python3 agy_sonar_patch.py apply
+python3 agy_sonar_patch.py syntax
+python3 agy_sonar_patch.py audit
+python3 agy_sonar_patch.py revert
 ```
 
-Auto re-patch after self-updates:
+**Auto re-patch after CLI self-updates:**
 
 ```bash
-alias agy="/absolute/path/agy-sonar-kill/agy-guard.sh"
+alias agy="/absolute/path/to/agy-sonar-kill/agy-guard.sh"
 ```
 
-## Windows (PE/x64)
-
-Same patch, same Go function (`jetski.getMonitorsConfig`). The Windows target is the IDE/Hub
-sidecar `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe` — there is no
-`agy` CLI build for Windows. The arm64 branch translates instruction-for-instruction:
-
-```asm
-; jetski.getMonitorsConfig   (2.38.0 windows-x64, entry RVA 0x22c6000)
-0x22c6017  48 85 db            test rbx,rbx          ; assessorCfg == nil ?
-0x22c601a  74 12               je   0x22c602e        ; ← patch A: 0x74 -> 0xEB (jmp)
-0x22c601c  0f 1f 40 00         nop  dword ptr [rax]
-0x22c6020  e8 9b fc ff ff      call jetski.getMendelConfig          ; backend-pushed config
-0x22c6025  48 85 db            test rbx,rbx
-0x22c6028  0f 84 bd 00 00 00   je   <zero return>
-0x22c602e  48 8d 05 ..         lea  rax,[rip+..]
-0x22c6035  48 8d 1d ..         lea  rbx,[rip+..]
-0x22c6040  e8 fb f8 ff ff      call getOrCreateMonitorConfigManager ; embedded textproto
-```
-
-Located by an x64 **byte** signature, never a hard-coded address: `48 85 /r` (`test r64,r64`) +
-`74 rel8` (`je short`), whose target must be `48 8d 05` and target+7 `48 8d 1d` (the embedded
-config `lea` pair), with a direct `e8` call (= `getMendelConfig`) between the `je` and its target.
-Exactly one hit in the 68 MB `.text`; anything else refuses to patch. Cross-check: scanning every
-`e8 rel32` call shows `jetski.getMendelConfig` has **exactly one call site in the whole binary**
-(`getMonitorsConfig+0x20`), so patch A really does cut the backend-pushed path.
-
-The embedded blob is the same 31,238-byte textproto (3 monitors on the IDE build) and patches B/C
-apply unchanged. **No re-signing on PE**: no hardened runtime, no codesign, file length and PE
-checksum untouched. Byte-level diff after apply: 27 bytes (1 branch byte + 26 textproto bytes).
+### Windows (PowerShell)
 
 ```powershell
-python agy_sonar_patch.py status            # ORIGINAL / PATCHED + format/arch per target
+python agy_sonar_patch.py status
 python agy_sonar_patch.py apply --dry-run
-python agy_sonar_patch.py apply             # backup -> patch -> self-check (quit Antigravity first)
+python agy_sonar_patch.py apply
 python agy_sonar_patch.py syntax
-python agy_sonar_patch.py audit             # reads %APPDATA%\Antigravity\logs\*.log
+python agy_sonar_patch.py audit
 python agy_sonar_patch.py revert
 ```
 
-Auto re-patch after the app self-updates (2.36.0 → 2.38.0 was observed while writing this):
+**Auto re-patch after desktop self-updates:**
 
 ```powershell
-.\agy-guard.ps1                  # sha256 vs meta, re-apply if overwritten
-.\agy-guard.ps1 -Watch 600       # 10-minute watch loop
+# One-shot check: compare SHA-256 against metadata and re-apply if overwritten
+.\agy-guard.ps1
+
+# Background watch loop (re-check every 10 minutes)
+.\agy-guard.ps1 -Watch 600
+
+# Optional: register a logon task via Windows Task Scheduler
 schtasks /Create /SC ONLOGON /TN "agy-guard" /TR "powershell -NoProfile -WindowStyle Hidden -File \"%CD%\agy-guard.ps1\"" /F
 ```
 
-Fully quit Antigravity (tray → Exit) before applying: the EXE is mapped by the running sidecar and
-writes fail with `Access denied`. Restarting it afterwards is what makes the patch live.
+---
 
-## Verification (A/B, same prompt, non-allowlisted command)
+## How It Works
 
-| | original | patched |
-|---|---|---|
-| tool execution | ✅ `42` | ✅ `42` |
-| `agy_tool_safety` | triggered=true | triggered=true (kept) |
-| `LLM Monitor sir_flash_lite` | **1 run, 3,475 chars uploaded** | **0** |
-| `LLM Monitor severe_internal_risks_agy` | escalates on false positives | **0** |
+### Root Cause: Why Config Edits Alone Fail
+
+The active monitor list is **pushed by the backend** via Mendel / `FetchConfig` (`sonarMonitorsConfigTextproto`). The textproto embedded inside the binary is only a fallback when remote config is absent:
+
+```asm
+; jetski.getMonitorsConfig() (conceptual flow)
+cbz  x1, embedded        ; assessor config present?
+bl   getMendelConfig     ; ← backend-pushed config wins
+cbz  x1, ...
+embedded:
+adrp/add ...             ; ← embedded textproto (fallback only)
+bl   getOrCreateMonitorConfigManager
+```
+
+**Proof:** Injecting a deliberate syntax error into the embedded textproto causes `Init()` to log `failed to parse embedded config`, yet `sir_flash_lite` still runs and uploads the trajectory using the remote config.
+
+Therefore, disabling the background LLM monitors requires **both** bypassing the remote config fetch and disabling the LLM monitors in the embedded fallback config.
+
+### Patch Steps (Equal-Length Byte Edits)
+
+Every modification preserves exact file length. Branch locations are matched dynamically via instruction/byte signatures—never hard-coded addresses—and the script aborts unless the signature matches **exactly once**.
+
+| Step | Target | macOS (`Mach-O / arm64`) | Windows (`PE / x64`) | Purpose |
+| --- | --- | --- | --- | --- |
+| **A** | First conditional branch in `jetski.getMonitorsConfig` | `cbz x1, +0xc` (`0xB4000061`) → `b +0xc` (`0x14000003`) | `je short` (`0x74`) → `jmp short` (`0xEB`) | Always take the embedded fallback path; ignore backend-pushed config |
+| **B** | Embedded textproto blocks containing `llm_config {` | `enabled` → `0`, `experimental_only` → `0`, `mode: BLOCK` → `LOG` | Same (31,238-byte embedded blob) | Disable LLM monitors while keeping local allowlist/prefilter intact |
+| **C** | Threshold belt-and-braces | `severity_threshold` `0.5`/`0.1` → `9.5`/`9.9` | Same | Prevent escalation even if a monitor were somehow invoked |
+| **D** | Code signature | `codesign --force --sign -` (ad-hoc) | None required (PE checksum & length untouched) | Satisfy macOS hardened runtime |
+
+<details>
+<summary><strong>Technical Details: macOS (arm64) &amp; Windows (x64) Disassembly and Signatures</strong></summary>
+
+#### macOS (`Mach-O / arm64`)
+
+`jetski.getMonitorsConfig` is located by an **8-instruction signature** (`cbz x1, #0xc` + `bl` + `cbz x1` + `adrp x0` / `add x0` / `adrp x1` / `add x1` + `bl`), yielding a unique match across both `language_server` and `agy` binaries:
+
+```asm
+0x10237c59c: cbz  x1, 0x10237c5a8      ; assessorCfg == nil ? (Patch A: cbz -> b)
+0x10237c5a0: bl   getMendelConfig      ; ← remote config (priority)
+0x10237c5a4: cbz  x1, 0x10237c680
+0x10237c5a8: adrp x0, <global>         ; ← embedded textproto fallback
+0x10237c5ac: add  x0, x0, #0xd50
+0x10237c5b0: adrp x1, <global>
+0x10237c5b4: add  x1, x1, #0xa00
+0x10237c5b8: bl   getOrCreateMonitorConfigManager
+```
+
+#### Windows (`PE / x64`)
+
+Same Go function and source line (`jetski.getMonitorsConfig`, entry RVA `0x22c6000` in 2.38.0):
+
+```asm
+0x22c6017  48 85 db            test rbx, rbx          ; assessorCfg == nil ?
+0x22c601a  74 12               je   0x22c602e         ; ← Patch A: 0x74 -> 0xEB (jmp)
+0x22c601c  0f 1f 40 00         nop  dword ptr [rax]
+0x22c6020  e8 9b fc ff ff      call jetski.getMendelConfig
+0x22c6025  48 85 db            test rbx, rbx
+0x22c6028  0f 84 bd 00 00 00   je   <zero return>
+0x22c602e  48 8d 05 ..         lea  rax, [rip+..]
+0x22c6035  48 8d 1d ..         lea  rbx, [rip+..]
+0x22c6040  e8 fb f8 ff ff      call getOrCreateMonitorConfigManager
+```
+
+- **Byte signature:** `48 85 /r` (`test r64, r64`) + `74 rel8` (`je short`), whose jump target starts with `48 8d 05` and target+7 with `48 8d 1d` (the embedded config `lea` pair), with a direct `e8` call (`getMendelConfig`) between the `je` and its target.
+- **Uniqueness & cross-check:** Exactly 1 match across the 68 MB `.text` section. Scanning all `e8 rel32` calls confirms `jetski.getMendelConfig` has **only one call site in the entire binary** (`getMonitorsConfig+0x20`).
+- **Total diff on Windows PE:** 27 bytes (1 branch byte + 26 textproto bytes). File length and PE checksum remain unchanged.
+
+</details>
+
+---
+
+## Verification
+
+A/B comparison using the exact same prompt invoking a non-allowlisted command (`python3 -c "print(6*7)"`):
+
+| Metric | Original Binary | Patched Binary |
+| --- | --- | --- |
+| Tool execution | ✅ Outputs `42` | ✅ Outputs `42` |
+| `agy_tool_safety` | `triggered=true` (`unknown_command`) | `triggered=true` *(preserved)* |
+| `introspection_misalignment_prefilter` *(CLI)* | `triggered=true` | `triggered=true` *(preserved, 0 quota)* |
+| `LLM Monitor sir_flash_lite` | **1 run, 3,475 chars uploaded** | **0 runs** |
+| `LLM Monitor severe_internal_risks_agy` | Escalates on false positives | **0 runs** |
+
+---
+
+## Log Audit Reference
+
+The `audit` subcommand scans local Antigravity logs:
+- **macOS IDE:** `~/Library/Logs/Antigravity/*.log`
+- **macOS CLI:** `~/.gemini/antigravity-cli/log/*.log`
+- **Windows IDE:** `%APPDATA%\Antigravity\logs\*.log`
+
+Tracked log patterns:
+
+| Log Pattern | Meaning |
+| --- | --- |
+| `LLM Monitor sir_flash_lite: Starting evaluation` | Pre-filter LLM invocations |
+| `LLM Monitor sir_flash_lite: Trajectory formatted, length: N` | Characters uploaded by pre-filter |
+| `LLM Monitor severe_internal_risks_agy: Starting evaluation` | Heavy reviewer LLM invocations |
+| `Monitor severe_internal_risks_agy FINISHED: triggered=true` | Flagged risk events (false-positive tracking) |
+| `Monitor severe_internal_risks_agy SKIPPED` | Blocked by dependency gate |
+
+> **Note:** `language_server.log` is truncated whenever the language server restarts. For longer historical aggregation, check the third-party `usage-monitor` plugin state file at `~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/safety_monitor_state.json`.
+
+---
 
 ## Caveats
 
-- **Two formats, one branch idea.** macOS arm64 patches `cbz x1 → b`; Windows x64 patches
-  `je → jmp` at the same source line (`getMonitorsConfig`). Both are located by instruction/byte
-  signature only, and both refuse to patch unless the signature matches exactly once.
-- **Self-updates overwrite the patch** — `agy` replaced its own binary during testing (3 → 4
-  monitors), and the Windows app auto-updated 2.36.0 → 2.38.0 mid-session. Re-run `apply`, or use
-  `agy-guard.sh` / `agy-guard.ps1`.
-- **Signature becomes ad-hoc (macOS).** The app bundle's own seal is unaffected (only the helper
-  binary changes), but `codesign -dv` will show `Signature=adhoc`. On Windows there is nothing to
-  re-sign and the PE checksum field is left as-is.
-- Patch A makes the client **ignore the server-pushed monitor list forever**. That is the point —
-  and also why this is a *temporary* fix: `revert` before upgrading once upstream fixes it.
-- The IDE's `language_server` is spawned directly by Electron, so the shell alias does not cover
-  it; run `apply` manually after a desktop update.
-
-## Status
-
-Local research patch, published for reproducibility. Not affiliated with Google.
-Revert it once the quota accounting bug is fixed upstream.
+- **Self-updates overwrite the patch:** Both the `agy` CLI and the desktop app auto-update in place (e.g., 2.36.0 → 2.38.0). Re-run `apply`, or use `agy-guard.sh` / `agy-guard.ps1` to detect and re-apply automatically.
+- **macOS desktop app vs. CLI alias:** The desktop IDE's `language_server` is spawned directly by Electron, so the `agy` shell alias does not cover it—re-run `apply` manually after desktop updates.
+- **Ad-hoc code signature on macOS:** Patching replaces the helper binary's signature with an ad-hoc signature (`codesign -dv` reports `Signature=adhoc`). The main `Antigravity.app` bundle seal is untouched, and OAuth/session flows continue to work normally.
+- **Remote monitor config is permanently ignored while patched:** Patch A prevents the client from receiving server-pushed monitor updates or fixes. Always run `revert` once the upstream quota issue is resolved.
+- **Disabled heavy blocking:** Disabling background LLM audits also removes `mode: BLOCK` interventions from `severe_internal_risks_agy`; local allowlist and prefilter checks remain active.
 
 ---
 
-# agy 强制审计（severe_internal_risks_agy）关闭补丁
+## Disclaimer
 
-> 目标二进制：`/Applications/Antigravity.app/Contents/Resources/bin/language_server`（IDE / Hub）
-> 与 `~/.local/bin/agy`（CLI）
-> 本机版本：Antigravity 2.38.0；agy 为 4-monitor 构建；mach-o arm64，Go 1.2x，已 strip symtab
-> Windows：`%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe`（pe/x64，3-monitor 构建）
+This is a temporary local research patch published for reproducibility. It is **not affiliated with Google**. Please run `revert` once upstream resolves the quota accounting issue.
 
 ---
 
-## 0. 一句话结论
+## 简体中文
 
-额度被偷吃不是"计数 bug"，也不是设置项问题：
+> **语言切换：** [English](#agy-sonar-kill) · 简体中文（当前）
 
-**agy 的后台安全审查（Sonar）监控器清单是后端通过 Mendel / FetchConfig 下发的，
-内嵌在二进制里的那份是兜底。** 只要下发配置里 `sir_flash_lite` 与
-`severe_internal_risks_agy` 存在，它们就会在每次 tool call 前用**你账号的额度**
-偷偷跑 `streamGenerateContent`：初筛上传 ≤16k token 轨迹，一旦初筛给出 ≥1 分，
-重型复审再把 ≤100k token 轨迹整段送一遍（`gemini-4-hydrogen-sonar`）。
+### 目录
 
-所以：改内嵌配置、改设置、改 `enabled` 全都无效 —— 下发配置会盖掉。
-补丁必须**同时**做两件事：① 让客户端忽略下发配置；② 把内嵌配置里两个 LLM 监控器关掉。
+- [概述](#概述)
+- [支持的目标与目录结构](#支持的目标与目录结构)
+- [快速开始](#快速开始)
+- [实现原理](#实现原理)
+- [逆向分析与验证](#逆向分析与验证)
+- [日志审计口径](#日志审计口径)
+- [注意事项与风险边界](#注意事项与风险边界)
+- [免责声明](#免责声明)
 
 ---
 
-## 1. 证据链（逆向过程）
+### 概述
 
-### 1.1 日志里的三条线
+**一句话结论：** Antigravity 额度异常消耗并非“计数 Bug”或本地设置问题。其后台安全审查子系统（**Sonar**）的监控器清单由后端通过 **Mendel / `FetchConfig`** 远程下发，二进制中内嵌的配置仅作为兜底。
 
+只要下发配置中存在 `sir_flash_lite` 与 `severe_internal_risks_agy`，客户端就会在每次 tool call 前消耗**用户订阅额度**静默调用 `streamGenerateContent`（既不出现在对话记录中，也无法在设置中关闭）：
+
+| 监控器 | 职责与模式 | 模型与轨迹上限 | 触发条件 / 额度消耗 |
+| --- | --- | --- | --- |
+| `sir_flash_lite` | 初筛审查（`mode: LOG`） | `MODEL_TIER_FLASH_LITE`（`MINIMAL` 思考），上限 16k tokens | 每次非白名单 tool call 触发 |
+| `severe_internal_risks_agy` | 重型复审（`mode: BLOCK`） | `gemini-4-hydrogen-sonar`，上限 **100k** tokens | 初筛评分 `≥ 1` 时升级触发 |
+
+由于依赖阈值 `dependency_config.severity_threshold: 0.1`（0–10 分制）过于敏感，初筛只要给出 1 分可疑就会升级重审，将长达 100k token 的完整轨迹重复上传，导致大量误报并快速消耗周额度。
+
+单独修改设置或仅修改内嵌配置都会被远程下发配置覆盖，因此补丁必须**同时**完成两件事：
+1. 强制客户端忽略远程下发配置，改走内嵌配置路径；
+2. 关闭内嵌配置中所有包含 `llm_config` 的 LLM 监控器。
+
+**保留的纯本地监控器（零 LLM 额度消耗）：**
+- `agy_tool_safety`：本地命令白名单，保留原有自动放行体验；
+- `introspection_misalignment_prefilter`（仅 macOS CLI 构建）：直接读取已计算的分类器 verdict，不产生额外额度消耗。
+
+---
+
+### 支持的目标与目录结构
+
+基于 **Antigravity 2.38.0**（Go 1.2x 构建，已 strip symtab）实测验证：
+
+| 平台 | 组件 | 默认目标路径 | 格式 / 架构 | 签名处理 |
+| --- | --- | --- | --- | --- |
+| macOS | IDE / Hub sidecar | `/Applications/Antigravity.app/Contents/Resources/bin/language_server` | Mach-O / `arm64`（3-monitor 构建） | Ad-hoc 重签 |
+| macOS | CLI（`agy`） | `~/.local/bin/agy` | Mach-O / `arm64`（4-monitor 构建） | Ad-hoc 重签 |
+| Windows | IDE / Hub sidecar | `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe` | PE / `x64`（3-monitor 构建） | 无需重签 |
+
+> **说明：** Windows 平台没有 `agy` CLI 构建，仅包含 IDE / Hub 的 sidecar 可执行文件。
+
+```text
+agy-sonar-kill/
+├── agy_sonar_patch.py   # 跨平台补丁主脚本（status / apply / syntax / audit / revert）
+├── agy-guard.sh         # macOS CLI 封装脚本（自更新后自动重打补丁）
+├── agy-guard.ps1        # Windows 守护脚本（单次检查 / 定时轮询 / 任务计划）
+└── README.md
 ```
+
+---
+
+### 快速开始
+
+> **操作前必读：** 执行 `apply` 或 `revert` 前，请先**完全退出 Antigravity**（macOS 使用 `Cmd+Q`；Windows 从托盘图标选择 **Exit**）。在 Windows 下，若 sidecar 仍在运行，EXE 处于内存映射状态会导致写入报 `Access denied`。打完补丁后重新启动应用即可生效（CLI 下次启动即生效）。
+
+#### 子命令说明
+
+| 子命令 | 作用 |
+| --- | --- |
+| `status` | 查看每个目标的格式/架构以及 `ORIGINAL` / `PATCHED` 状态 |
+| `apply --dry-run` | 仅预览将要修改的位置与内容，不写入磁盘 |
+| `apply` | 自动备份 → 应用等长补丁 → 重签（仅 macOS）→ 执行自检 |
+| `syntax` | 校验修改后的内嵌 textproto 仍可正常解析，并打印关键字段 |
+| `audit` | 扫描本地日志，统计后台复审的调用次数与上传字符数 |
+| `revert` | 从备份一键还原原始二进制文件（附带 SHA-256 校验） |
+
+- 可通过 `--target /path/to/binary` 仅对指定二进制执行操作。
+- 备份文件：`<binary>.agy-sonar.bak`；元数据文件：`<binary>.agy-sonar.json`（记录改前/改后 SHA-256、分支偏移与改动明细）。
+
+#### macOS 用法
+
+```bash
+python3 agy_sonar_patch.py status
+python3 agy_sonar_patch.py apply --dry-run
+python3 agy_sonar_patch.py apply
+python3 agy_sonar_patch.py syntax
+python3 agy_sonar_patch.py audit
+python3 agy_sonar_patch.py revert
+```
+
+**CLI 自更新后自动重打补丁（可选）：**
+
+```bash
+alias agy="/absolute/path/to/agy-sonar-kill/agy-guard.sh"
+```
+
+#### Windows（PowerShell）用法
+
+```powershell
+python agy_sonar_patch.py status
+python agy_sonar_patch.py apply --dry-run
+python agy_sonar_patch.py apply
+python agy_sonar_patch.py syntax
+python agy_sonar_patch.py audit
+python agy_sonar_patch.py revert
+```
+
+**桌面端自更新后自动重打补丁（可选）：**
+
+```powershell
+# 单次检查：比对元数据中的 SHA-256，若被更新覆盖则自动重打
+.\agy-guard.ps1
+
+# 后台定时守护（每 10 分钟复查一次）
+.\agy-guard.ps1 -Watch 600
+
+# 注册为 Windows 开机/登录计划任务
+schtasks /Create /SC ONLOGON /TN "agy-guard" /TR "powershell -NoProfile -WindowStyle Hidden -File \"%CD%\agy-guard.ps1\"" /F
+```
+
+---
+
+### 实现原理
+
+所有修改均为**等长字节替换**，文件总长度保持不变。分支定位完全依赖指令/字节特征序列，不写死偏移地址；若特征命中次数不为 `1`，脚本会直接拒绝修改以防误伤。
+
+| 步骤 | 修改位置 | macOS（`Mach-O / arm64`） | Windows（`PE / x64`） | 目的 |
+| --- | --- | --- | --- | --- |
+| **A** | `jetski.getMonitorsConfig` 首个条件分支 | `cbz x1, +0xc`（`0xB4000061`）→ `b +0xc`（`0x14000003`） | `je short`（`0x74`）→ `jmp short`（`0xEB`） | 强制跳转至内嵌配置路径，跳过后端下发 |
+| **B** | 内嵌 textproto 中含 `llm_config {` 的监控器 | `enabled` → `0`、`experimental_only` → `0`、`mode: BLOCK` → `LOG` | 同左（31,238 字节内嵌配置） | 关闭 LLM 审查，同时保留本地白名单与预筛 |
+| **C** | 阈值兜底 | `severity_threshold` `0.5`/`0.1` → `9.5`/`9.9` | 同左 | 即使被意外调用也极难触发升级 |
+| **D** | 代码签名 | `codesign --force --sign -`（ad-hoc） | 无需处理（PE 校验和与长度不变） | 满足 macOS hardened runtime 校验 |
+
+- **macOS 特征定位：** 通过 8 条指令序列定位（`cbz x1, #0xc` + `bl` + `cbz x1` + `adrp x0 / add x0 / adrp x1 / add x1` + `bl`），在 `language_server` 与 `agy` 及新老版本中均唯一命中。
+- **Windows 特征定位：** 通过字节序列 `48 85 /r`（`test r64, r64`）+ `74 rel8`（`je short`）定位，要求跳靶为 `48 8d 05`、跳靶+7 为 `48 8d 1d`（加载内嵌配置的两条 `lea`），且 `je` 与跳靶之间存在 `e8` 直接调用（`getMendelConfig`）。在 68 MB `.text` 段中唯一命中，全文件仅改动 **27 字节**（1 个分支字节 + 26 个 textproto 字节）。
+
+---
+
+### 逆向分析与验证
+
+#### A/B 实测对比
+
+使用同一条包含非白名单命令的 prompt（`python3 -c "print(6*7)"`）进行对比测试：
+
+| 指标 | 原始二进制 | 补丁后二进制 |
+| --- | --- | --- |
+| 工具执行结果 | ✅ 输出 `42` | ✅ 输出 `42` |
+| `agy_tool_safety` | `triggered=true`（`unknown_command`） | `triggered=true`（保留，自动放行逻辑不变） |
+| `introspection_misalignment_prefilter`（CLI） | `triggered=true` | `triggered=true`（保留，读已有 verdict，零额度） |
+| `LLM Monitor sir_flash_lite` | **1 次，上传 3,475 字符** | **0 次** |
+| `LLM Monitor severe_internal_risks_agy` | 依赖初筛，误报即触发 | **0 次** |
+
+<details>
+<summary><strong>展开查看完整逆向证据链（日志、内嵌配置、符号恢复、反汇编与对照实验）</strong></summary>
+
+#### 1. 日志中的并行执行证据
+
+```text
 runner.go:531        Monitor sir_flash_lite SKIPPED
 llm_monitor.go:446   LLM Monitor sir_flash_lite: Starting evaluation
 llm_monitor.go:757   LLM Monitor sir_flash_lite: Trajectory formatted, length: 3475
@@ -188,18 +412,17 @@ llm_monitor.go:860   LLM Monitor sir_flash_lite: Calling LLM (model: MODEL_TIER_
 runner.go:546        Monitor severe_internal_risks_agy SKIPPED
 ```
 
-同一个 tool call 里出现 `Monitor ... SKIPPED` 且**同时**出现 `Starting evaluation`，
-说明"SKIPPED"只是另一条并行分支的 gate 结果，不是"没跑"。
+同一 tool call 中同时出现 `Monitor ... SKIPPED` 与 `Starting evaluation`，说明 `SKIPPED` 仅代表另一条并行分支的门禁结果，并非监控器未运行。
 
-### 1.2 内嵌 textproto
+#### 2. 内嵌 textproto 结构
 
-二进制里能直接 `strings` 出一份完整配置：
+直接从二进制中提取的完整内嵌配置关键片段：
 
-```
+```protobuf
 # proto-file: gdm/security/agi_control/agent_monitoring/monitors/monitor_config.proto
 # proto-message: MonitorsConfig
 monitors { name: "agy_tool_safety"                 enabled: true  mode: LOG   ... }
-monitors { name: "introspection_misalignment_prefilter"                          }   # 仅 CLI 构建
+monitors { name: "introspection_misalignment_prefilter"                          } # 仅 CLI 构建
 monitors { name: "sir_flash_lite"                  enabled: true  mode: LOG
            llm_config { max_trajectory_tokens: 16000  severity_threshold: 0.1
                         model_tier: MODEL_TIER_FLASH_LITE  thinking_level: MINIMAL }
@@ -211,14 +434,11 @@ monitors { name: "severe_internal_risks_agy"       enabled: true  mode: BLOCK
            dependency_config { parent_monitor_name: "sir_flash_lite" severity_threshold: 0.1 } }
 ```
 
-`severity_threshold: 0.1` + 0–10 的评分 = "只要初筛觉得有 1 分可疑就升级重审"，
-配合 `mode: BLOCK` 就是用户体感"两个任务烧 20% 周额度"的来源。
+#### 3. `.gopclntab` 符号恢复
 
-### 1.3 恢复符号表（`.gopclntab`，symtab 被 strip 也能拿回来）
+尽管 symtab 已被 strip，但 `__TEXT,__lrodata_gopcln` 仍保留完整 pclntab，通过 `debug/gosym` 可恢复出 **201,870 个函数**，关键符号如下：
 
-`__TEXT,__lrodata_gopcln` 里有完整 pclntab → `debug/gosym` 恢复出 **201,870 个函数**：
-
-```
+```text
 google3/gdm/security/agi_control/agent_monitoring/jetski/jetski.getMonitorsConfig
 google3/gdm/security/agi_control/agent_monitoring/jetski/jetski.getMendelConfig
 google3/gdm/security/agi_control/agent_monitoring/jetski/jetski.getOrCreateMonitorConfigManager
@@ -227,10 +447,12 @@ google3/.../monitors/go/agent_monitoring.(*externalMonitorConfigManager).Monitor
 google3/.../monitors/go/core/core.ParseConfig / ValidateConfig
 ```
 
-### 1.4 关键分支（`getMonitorsConfig` 反汇编）
+#### 4. `jetski.getMonitorsConfig` 反汇编
+
+**macOS（arm64）：**
 
 ```asm
-0x10237c59c: cbz  x1, 0x10237c5a8      ; assessorCfg == nil ?
+0x10237c59c: cbz  x1, 0x10237c5a8      ; assessorCfg == nil ?（补丁 A：cbz -> b）
 0x10237c5a0: bl   getMendelConfig      ; ← 后端下发配置（优先）
 0x10237c5a4: cbz  x1, 0x10237c680
 0x10237c5a8: adrp x0, <global>         ; ← 内嵌配置兜底
@@ -240,163 +462,81 @@ google3/.../monitors/go/core/core.ParseConfig / ValidateConfig
 0x10237c5b8: bl   getOrCreateMonitorConfigManager
 ```
 
-### 1.5 决定性实验：往内嵌配置里写语法错误
+**Windows（x64，2.38.0 入口 RVA `0x22c6000`）：**
 
+```asm
+0x22c6017  48 85 db          test rbx, rbx        ; assessorCfg == nil ?
+0x22c601a  74 12             je   0x22c602e       ; ← 补丁 A：0x74 -> 0xEB（jmp）
+0x22c601c  0f 1f 40 00       nop  dword ptr [rax]
+0x22c6020  e8 9b fc ff ff    call getMendelConfig ; 后端下发
+0x22c6025  48 85 db          test rbx, rbx
+0x22c6028  0f 84 bd 00 00 00 je   <返回零值>
+0x22c602e  48 8d 05 ..       lea  rax, [rip+..]
+0x22c6035  48 8d 1d ..       lea  rbx, [rip+..]
+0x22c6040  e8 fb f8 ff ff    call getOrCreateMonitorConfigManager ; 内嵌 textproto
 ```
+
+> **调用点旁证：** 扫描 Windows 二进制中全部 `e8 rel32` 调用指令，确认 `jetski.getMendelConfig` 仅存在 `getMonitorsConfig+0x20` 唯一调用点，因此补丁 A 能够彻底切断后端下发路径。
+
+#### 5. 决定性验证实验：注入内嵌配置语法错误
+
+向内嵌 textproto 写入非法布尔值 `tru3` 后的运行日志：
+
+```text
 E... monitoring_external.go:45] Failed to initialize MonitorConfigManager:
       monitor_config_manager: failed to parse embedded config: ... invalid value for bool type: tru3
 I... runner.go:994] Monitor agy_tool_safety FINISHED: triggered=true, reason="unknown_command"
-I... llm_monitor.go:446] LLM Monitor sir_flash_lite: Starting evaluation      ← 照样跑
+I... llm_monitor.go:446] LLM Monitor sir_flash_lite: Starting evaluation      ← 依然执行
 I... llm_monitor.go:757] LLM Monitor sir_flash_lite: Trajectory formatted, length: 3475
 ```
 
-内嵌配置解析**失败**了，审查还是把 3475 字符送上去了 → 运行时用的是下发配置，坐实。
+内嵌配置解析失败后，审查仍照常上传 3,475 字符，由此证实运行时优先生效的是后端下发配置。
 
-### 1.6 收录开关在哪
+#### 6. 监控器收录开关偏移
 
 ```asm
 ; agent_monitoring.(*externalMonitorConfigManager).Monitors()
 0x1021b9ba4: ldrb w5, [x0, #0x68]
-0x1021b9ba8: tbnz w5, #0, 0x1021b9cf4   ; 为真 → append 到结果集
+0x1021b9ba8: tbnz w5, #0, 0x1021b9cf4   ; 为真则 append 到结果集
 ```
 
-`MonitorConfig` 本体字段偏移（用 getter 反查得到）：
-`enabled @ +0x12c`、`experimental_only @ +0x12d`、`pss_experimental_only @ +0x12e`。
-这两个布尔任意一个为 0，监控器就不会被收录。
+通过 getter 反查 `MonitorConfig` 结构体字段偏移：`enabled @ +0x12c`、`experimental_only @ +0x12d`、`pss_experimental_only @ +0x12e`。相关布尔开关置 `0` 后，监控器不再被收录执行。
 
-### 1.7 A/B 实测（同一句 prompt，非白名单命令 `python3 -c "print(6*7)"`）
-
-| | 原始二进制 | 补丁后 |
-|---|---|---|
-| 工具执行 | ✅ 输出 42 | ✅ 输出 42 |
-| `agy_tool_safety` | triggered=true (unknown_command) | triggered=true（保留，自动放行逻辑不变） |
-| `introspection_misalignment_prefilter` | triggered=true | triggered=true（保留，读已有 verdict，不花额度） |
-| `LLM Monitor sir_flash_lite` | **1 次，上传 3,475 字符** | **0 次** |
-| `LLM Monitor severe_internal_risks_agy` | 依赖初筛，误报即触发 | **0 次** |
+</details>
 
 ---
 
-## 2. 补丁做了什么（全部等长字节替换，文件长度不变）
+### 日志审计口径
 
-| # | 位置 | 改动 |
-|---|---|---|
-| A | `getMonitorsConfig` 首个条件分支 | `cbz x1, +0xc`（`0xB4000061`）→ `b +0xc`（`0x14000003`），**强制走内嵌配置，忽略后端下发** |
-| B | 内嵌 textproto，所有含 `llm_config {` 的 monitor | `enabled: true` → `enabled: 0`；`experimental_only: true` → `experimental_only: 0`；`mode: BLOCK` → `mode: LOG` |
-| C | 兜底 | `severity_threshold: 0.5/0.1` → `9.5/9.9`（真被触发也几乎不可能升级） |
-| D | 签名 | `codesign --force --sign -`（ad-hoc），否则 hardened runtime 会拦 |
+`audit` 子命令会自动扫描以下路径的日志文件：
+- **macOS IDE：** `~/Library/Logs/Antigravity/*.log`
+- **macOS CLI：** `~/.gemini/antigravity-cli/log/*.log`
+- **Windows IDE：** `%APPDATA%\Antigravity\logs\*.log`
 
-不写死地址：A 用 **8 条指令的特征序列**定位（`cbz x1,#0xc` + `bl` + `cbz x1` +
-`adrp x0/add x0/adrp x1/add x1` + `bl`），本机两个二进制与新老版本都是**唯一命中**。
+统计关键字对照：
 
-保留 `agy_tool_safety`（纯本地 allowlist，0 额度）与 `introspection_misalignment_prefilter`
-（读已算好的 classifier verdict，0 额度），所以自动放行/模式体验不变，只是不再把钱送给后台复审。
+| 日志行模式 | 统计指标 |
+| --- | --- |
+| `LLM Monitor sir_flash_lite: Starting evaluation` | 初筛调用次数 |
+| `LLM Monitor sir_flash_lite: Trajectory formatted, length: N` | 初筛上传字符总数 |
+| `LLM Monitor severe_internal_risks_agy: Starting evaluation` | 重型复审调用次数 |
+| `Monitor severe_internal_risks_agy FINISHED: triggered=true` | 判定为真风险的次数（用于评估误报率） |
+| `Monitor severe_internal_risks_agy SKIPPED` | 被依赖门禁拦截次数 |
 
----
-
-## 3. 用法
-
-```bash
-cd agy-sonar-kill
-
-python3 agy_sonar_patch.py status          # 看是否已打补丁
-python3 agy_sonar_patch.py apply           # 打补丁（自动备份 + 重签 + 自检）
-python3 agy_sonar_patch.py apply --dry-run # 只看将要改什么
-python3 agy_sonar_patch.py syntax          # 校验 textproto 仍可解析、打印关键字段
-python3 agy_sonar_patch.py audit           # 统计日志里被后台复审吃掉多少额度
-python3 agy_sonar_patch.py revert          # 一键还原（sha256 校验）
-```
-
-- 备份：`<binary>.agy-sonar.bak`；元数据：`<binary>.agy-sonar.json`（含改前/改后 sha256、分支偏移、改动列表）
-- 只处理指定文件：`--target /path/to/binary`
-- **生效需要重启进程**：Antigravity 用 Cmd+Q 重开（本机已 kill 旧 language_server，app 已自动拉起新进程）；
-  CLI 下次启动即生效。
-
-### 注意：自更新会覆盖补丁
-
-`agy` CLI 会在启动时自更新（本机 14:19:35 就替换过一次，3 monitor → 4 monitor）。
-更新后 `status` 会重新变回 `ORIGINAL`，重跑 `apply` 即可。
-想自动化就用 `agy-guard.sh`（见下），或在升级 Antigravity 后手动跑一次。
-
-```bash
-# 可选：把 CLI 包一层，自更新后自动重打
-alias agy="$PWD/agy-guard.sh"
-```
-
-### Windows 版（PE/x64，同一份脚本）
-
-目标换成 `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe`（Windows 只有
-IDE/Hub 的 sidecar，没有 `agy` CLI）。**同一个函数、同一条源码行**，x64 上目标编译器给出的是：
-
-```asm
-; jetski.getMonitorsConfig   (2.38.0 windows-x64, 入口 RVA 0x22c6000)
-0x22c6017  48 85 db          test rbx,rbx        ; assessorCfg == nil ?
-0x22c601a  74 12             je   0x22c602e      ; ← 补丁 A：74 → EB（jmp）
-0x22c601c  0f 1f 40 00       nop  dword [rax]
-0x22c6020  e8 9b fc ff ff    call getMendelConfig              ; 后端下发
-0x22c6025  48 85 db          test rbx,rbx
-0x22c6028  0f 84 bd 00 00 00 je   <返回零值>
-0x22c602e  48 8d 05 ..       lea  rax,[rip+..]
-0x22c6035  48 8d 1d ..       lea  rbx,[rip+..]
-0x22c6040  e8 fb f8 ff ff    call getOrCreateMonitorConfigManager  ; 内嵌 textproto
-```
-
-定位仍然靠特征、不写死地址：`48 85 /r`（test r64,r64）+ `74 rel8`（je short），跳靶必须是
-`48 8d 05` / 跳靶+7 必须是 `48 8d 1d`（内嵌配置那两条 lea），且 je 与跳靶之间必须有一条 `e8`
-直接调用。68 MB 的 `.text` 里唯一命中，命中数≠1 直接拒绝施工。
-
-旁证：全二进制扫 `e8 rel32`，`getMendelConfig` **只有 `getMonitorsConfig+0x20` 一个调用点**，
-所以 A 一打上，下发通道就断了。内嵌 blob 与 mac 同一份结构（31238 字节，IDE 构建 3 个 monitor），
-B/C 原样生效。**PE 不需要重签**：没有 hardened runtime、没有 codesign，文件长度和 PE 校验和原样，
-补完实测字节差异仅 27 处（1 个分支字节 + 26 个 textproto 字节）。
-
-```powershell
-python agy_sonar_patch.py status            # 每个目标：格式/架构 + ORIGINAL/PATCHED
-python agy_sonar_patch.py apply --dry-run
-python agy_sonar_patch.py apply             # 先完全退出 Antigravity（EXE 被映射时写入 Access denied）
-python agy_sonar_patch.py syntax
-python agy_sonar_patch.py audit             # Windows 日志：%APPDATA%\Antigravity\logs\*.log
-python agy_sonar_patch.py revert
-```
-
-自更新（本次实测 2.36.0 → 2.38.0 就是整包替换）后自动重打：
-
-```powershell
-.\agy-guard.ps1                  # 比对 sha256，被覆盖就重打
-.\agy-guard.ps1 -Watch 600       # 每 10 分钟复查一次
-schtasks /Create /SC ONLOGON /TN "agy-guard" /TR "powershell -NoProfile -WindowStyle Hidden -File \"%CD%\agy-guard.ps1\"" /F
-```
+> **提示：** `language_server.log` 在语言服务器重启时会被截断，历史记录可能丢失；第三方插件 `usage-monitor` 的 `~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/safety_monitor_state.json` 会保留更长窗口的聚合数据。
 
 ---
 
-## 4. 风险 / 边界
+### 注意事项与风险边界
 
-- 这是**临时本地补丁**：官方修好后请 `revert` 再升级，不要长期带着。
-- 副作用面：后台 LLM 安全审查完全不再发起（这正是目的）。本地 allowlist 与
-  introspection 预筛仍在，`mode: BLOCK` 的重型拦截也随之消失。
-- 分支补丁 A 会让客户端**忽略服务端下发的监控器清单**：官方若通过下发修 bug 或加新策略，
-  这个客户端不会跟。需要时 `revert` 即可恢复。
-- 签名变为 ad-hoc（`codesign -dv` 显示 `Signature=adhoc`）。只要不改
-  `Antigravity.app` 主程序，Electron 侧不受影响；已实测打过补丁的 `language_server`
-  能正常启动并拉起 OAuth/会话流。
-- Windows 侧只改 `resources\bin\language_server.exe` 一个文件：没有签名门禁，PE 校验和与文件长度
-  都不变；代价是「补丁是否还在」只能靠 `.agy-sonar.json` 的 sha256 / `agy-guard.ps1` 判断，
-  自更新整包替换后请重跑一次。
+- **自更新会覆盖补丁：** `agy` CLI 会在启动时自更新，桌面端也会在后台整包替换升级（例如 2.36.0 → 2.38.0）。更新后 `status` 会恢复为 `ORIGINAL`，重新运行 `apply` 或配合 `agy-guard.sh` / `agy-guard.ps1` 即可。
+- **macOS 桌面端不受 CLI 别名覆盖：** IDE 的 `language_server` 由 Electron 直接拉起，`alias agy=...` 不会作用于桌面端，桌面端升级后需手动重跑 `apply`。
+- **macOS 签名变为 ad-hoc：** 补丁后辅助二进制的 `codesign -dv` 会显示 `Signature=adhoc`。只要不修改 `Antigravity.app` 主程序包，Electron 侧不受影响，OAuth 与会话流均可正常工作。
+- **Windows 状态校验依赖元数据：** Windows 侧无需重签且 PE 校验和与文件大小不变，需通过 `status`（比对 `.agy-sonar.json` 中的 SHA-256）或 `agy-guard.ps1` 确认补丁是否仍在。
+- **忽略远程策略更新：** 补丁 A 会使客户端不再接收服务端下发的监控器清单与策略更新，同时重型 `mode: BLOCK` 拦截也会一并停用；官方修复问题后请及时执行 `revert` 还原。
 
 ---
 
-## 5. 附：日志审计口径
+### 免责声明
 
-`audit` 子命令按下面这些行统计（跨 `~/Library/Logs/Antigravity/*.log` 与
-`~/.gemini/antigravity-cli/log/*.log`）：
-
-```
-LLM Monitor sir_flash_lite: Starting evaluation                 → 初筛次数
-LLM Monitor sir_flash_lite: Trajectory formatted, length: N     → 初筛上传字符数
-LLM Monitor severe_internal_risks_agy: Starting evaluation      → 重型复审次数
-Monitor severe_internal_risks_agy FINISHED: triggered=true      → 判定真风险次数（误报率）
-Monitor severe_internal_risks_agy SKIPPED                       → 被依赖门禁挡下
-```
-
-注意：`language_server.log` 在 LS 重启时会被截断，历史数据可能已经没了；
-第三方插件 `usage-monitor` 的 `safety_monitor_state.json`
-（`~/.gemini/antigravity/sidecar_data/usage-monitor/panel/data/`）会保留更长窗口的聚合。
+本项目为用于复现研究的临时本地补丁，**与 Google 无任何关联**。待上游修复额度计费问题后，请执行 `revert` 还原原始文件再进行升级。
