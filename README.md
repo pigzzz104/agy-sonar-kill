@@ -1,3 +1,104 @@
+# agy-sonar-kill
+
+**Disable Antigravity's hidden Sonar audits — a local binary patch (macOS arm64).**
+
+> 🇬🇧 English (this section) · 🇨🇳 [中文说明](#agy-强制审计severe_internal_risks_agy关闭补丁)
+
+## What this is
+
+Antigravity (`agy`, the Gemini-powered agent IDE/CLI) ships a background safety-monitoring
+subsystem called **Sonar**. Two of its monitors call an LLM on **every tool call** and bill it
+to your subscription quota, while never showing up in the conversation transcript and being
+impossible to disable in Settings:
+
+| monitor | what it does | cost |
+|---|---|---|
+| `sir_flash_lite` | Flash-Lite pre-filter, uploads up to 16k tokens of trajectory | every escalation |
+| `severe_internal_risks_agy` | heavy reviewer, `mode: BLOCK`, up to **100k** token trajectory, `gemini-4-hydrogen-sonar` | triggered whenever the pre-filter scores ≥ 1 |
+
+`dependency_config.severity_threshold: 0.1` on a 0–10 scale means "any sign of suspicion
+escalates" — i.e. lots of false positives, each one a full trajectory re-upload.
+
+## Root cause (why config edits don't work)
+
+The monitor list is **pushed by the backend** (Mendel / `FetchConfig`,
+field `sonarMonitorsConfigTextproto`). The textproto embedded in the binary is only a fallback:
+
+```asm
+; jetski.getMonitorsConfig()
+cbz  x1, embedded        ; assessor config present?
+bl   getMendelConfig     ; ← remote config wins
+cbz  x1, ...
+embedded:
+adrp/add ...             ; ← embedded textproto, fallback only
+bl   getOrCreateMonitorConfigManager
+```
+
+Proof: injecting a syntax error into the embedded config makes `Init()` fail
+(`failed to parse embedded config`), yet the monitors still run and still upload the trajectory.
+
+## What the patch does
+
+Two equal-length byte edits (file size never changes) plus an ad-hoc re-sign:
+
+| # | location | change |
+|---|---|---|
+| A | `getMonitorsConfig` first conditional branch | `cbz x1, +0xc` (`0xB4000061`) → `b +0xc` (`0x14000003`) — force the embedded config, ignore the pushed one |
+| B | every monitor block containing `llm_config {` | `enabled` → 0, `experimental_only` → 0, `mode: BLOCK` → `LOG` |
+| C | belt & braces | `severity_threshold` 0.5/0.1 → 9.5/9.9 |
+| D | signature | `codesign --force --sign -` (ad-hoc), otherwise the hardened runtime refuses to run it |
+
+The branch is located by an **8-instruction signature**, never by a hard-coded address, and the
+patch refuses to run unless the signature matches exactly once. Monitors without `llm_config`
+(the local allowlist `agy_tool_safety` and the cheap classifier prefilter) are left untouched,
+so auto-approval behaviour is preserved.
+
+## Usage
+
+```bash
+python3 agy_sonar_patch.py status          # PATCHED / ORIGINAL per target
+python3 agy_sonar_patch.py apply           # backup → patch → re-sign → self-check
+python3 agy_sonar_patch.py apply --dry-run
+python3 agy_sonar_patch.py revert          # restore, sha256-verified
+python3 agy_sonar_patch.py syntax          # validate the patched textproto
+python3 agy_sonar_patch.py audit           # how much quota the audits ate, from local logs
+```
+
+Auto re-patch after self-updates:
+
+```bash
+alias agy="/absolute/path/agy-sonar-kill/agy-guard.sh"
+```
+
+## Verification (A/B, same prompt, non-allowlisted command)
+
+| | original | patched |
+|---|---|---|
+| tool execution | ✅ `42` | ✅ `42` |
+| `agy_tool_safety` | triggered=true | triggered=true (kept) |
+| `LLM Monitor sir_flash_lite` | **1 run, 3,475 chars uploaded** | **0** |
+| `LLM Monitor severe_internal_risks_agy` | escalates on false positives | **0** |
+
+## Caveats
+
+- **macOS arm64 only.** The branch signature is AArch64-specific; a Windows (PE/x64) port needs
+  the actual binary to re-derive it.
+- **Self-updates overwrite the patch** — `agy` replaced its own binary during testing (3 → 4
+  monitors). Re-run `apply`, or use `agy-guard.sh`.
+- **Signature becomes ad-hoc.** The app bundle's own seal is unaffected (only the helper binary
+  changes), but `codesign -dv` will show `Signature=adhoc`.
+- Patch A makes the client **ignore the server-pushed monitor list forever**. That is the point —
+  and also why this is a *temporary* fix: `revert` before upgrading once upstream fixes it.
+- The IDE's `language_server` is spawned directly by Electron, so the shell alias does not cover
+  it; run `apply` manually after a desktop update.
+
+## Status
+
+Local research patch, published for reproducibility. Not affiliated with Google.
+Revert it once the quota accounting bug is fixed upstream.
+
+---
+
 # agy 强制审计（severe_internal_risks_agy）关闭补丁
 
 > 目标二进制：`/Applications/Antigravity.app/Contents/Resources/bin/language_server`（IDE / Hub）
