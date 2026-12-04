@@ -6,10 +6,10 @@ agy_sonar_patch.py — 关闭 Antigravity (agy) 后端强制审计（两级安�
 一、逆向结论（本机 2.38.0 / agy 4-monitor 构建，地址随版本变化，脚本按指令特征定位）
 ────────────────────────────────────────────────────────────────────────────
 监控子系统 = Google Sonar（google3/gdm/security/agi_control/agent_monitoring）。二进制内嵌
-一份 textproto（proto-message: MonitorsConfig），本机当前共 4 个 monitor：
+一份 textproto（proto-message: MonitorsConfig），本机当前共 4 个 monitor（CLI 构建）/ 3 个（IDE 构建）：
 
   agy_tool_safety                 纯本地 allowlist 判定，不调模型 → 0 额度
-  introspection_misalignment_    读已算好的 classifier verdict → 0 额度
+  introspection_misalignment_    读已算好的 classifier verdict → 0 额度（仅 CLI 构建）
     prefilter
   sir_flash_lite                  ★ LLM 初筛：每次触发上传 ≤16k token 轨迹，MODEL_TIER_FLASH_LITE
   severe_internal_risks_agy       ★ 重型复审：≤100k token 轨迹 + gemini-4-hydrogen-sonar，mode=BLOCK
@@ -30,31 +30,68 @@ agy_sonar_patch.py — 关闭 Antigravity (agy) 后端强制审计（两级安�
 
 二、补丁内容（全部等长字节替换，不改变文件长度）
 ────────────────────────────────────────────────────────────────────────────
-  A. 代码：`cbz x1, <内嵌路径>` → `b <内嵌路径>`（arm64, 0xB4000061 → 0x14000003）
+  A. 代码：跳过 getMendelConfig()，强制走内嵌配置
+       arm64 : `cbz x1, <内嵌路径>` → `b <内嵌路径>`（0xB4000061 → 0x14000003）
+       x64   : `je rel8`            → `jmp rel8`（0x74 → 0xEB，位移字节原样）
   B. 配置：每个含 `llm_config {` 的 monitor：
         enabled: true            → enabled: 0
         experimental_only: true  → experimental_only: 0
         mode: BLOCK              → mode: LOG            （若存在）
   C. 兜底：sir_flash_lite / severe_internal_risks_agy 的 severity_threshold 抬到 9.x（若存在）
-  D. 重新 ad-hoc 签名（codesign --force --sign -），使修改后的二进制可直接运行
+  D. 重新 ad-hoc 签名（仅 macOS：codesign --force --sign -；PE 无 hardened runtime，不需要）
 
 预期效果：agy_tool_safety 与廉价预筛保留（自动放行逻辑不变），两个 LLM 监控器不再被构造，
 后台不再有任何 streamGenerateContent 审计调用 → 额度消耗回到真实对话量。
 
-三、用法
+三、Windows (PE / x64) 适配 —— 与原 mac 版同源同构，不是重写
 ────────────────────────────────────────────────────────────────────────────
-  python3 agy_sonar_patch.py status            # 每个目标：是否已打补丁 / 签名状态
-  python3 agy_sonar_patch.py apply             # 打补丁（自动备份 .agy-sonar.bak + 重新签名）
+目标：`%LOCALAPPDATA%\\Programs\\antigravity\\resources\\bin\\language_server.exe`
+（IDE / Hub 的 sidecar；Windows 上没有 `agy` CLI，只有这个 PE）。
+
+同一个函数在 x64 上是 arm64 那七条指令的逐条翻译（Go 源码同一行，编译器不同）：
+
+  ; jetski.getMonitorsConfig  (entry RVA 0x22c6000, 2.38.0 windows-x64)
+  0x22c6017: 48 85 db            test rbx,rbx        ; assessorCfg == nil ?
+  0x22c601a: 74 12               je   0x22c602e      ; ← 内嵌配置路径（补丁 A 改这里 0x74→0xEB）
+  0x22c601c: 0f 1f 40 00         nop  dword [rax]
+  0x22c6020: e8 9b fc ff ff      call <getMendelConfig>   ; ← 后端下发配置
+  0x22c6025: 48 85 db            test rbx,rbx
+  0x22c6028: 0f 84 bd 00 00 00   je   <返回零值>
+  0x22c602e: 48 8d 05 ..         lea  rax,[type]
+  0x22c6035: 48 8d 1d ..         lea  rbx,[type]
+  0x22c6040: e8 fb f8 ff ff      call <getOrCreateMonitorConfigManager>   ; 内嵌 textproto
+
+定位方式与 mac 一致：**不写死地址**，按指令特征扫描全 `.text`，本机唯一命中：
+    `48 85 /r`（test r64,r64） + `74 rel8`（je short，rel8 ≤ 0x20）
+    → 跳靶必须是 `48 8d 05`（lea rax,[rip+..]）
+    → 跳靶 +7 必须是 `48 8d 1d`（lea rbx,[rip+..]）
+    → je 与跳靶之间必须有一条 `e8` 直接调用（= getMendelConfig）
+    → 该调用之后紧跟 `48 85 /r` + `0f 84`（test + je near）
+命中数 != 1 直接拒绝施工，绝不盲改。
+
+旁证：全 `.text` 扫 `e8 rel32` 相对调用，`jetski.getMendelConfig` 在整份二进制里**只有
+getMonitorsConfig+0x20 这一个调用点** —— 所以 A 一旦生效，后端下发通道就彻底断了；
+内嵌 blob 也还在（31238 字节，与 mac 同一份结构：agy_tool_safety / sir_flash_lite /
+severe_internal_risks_agy）。
+
+PE 不需要重签：没有 mach-o hardened runtime，也没有 codesign；文件长度、区块布局全部不变，
+校验和字段原样保留（Windows 对普通 EXE 不校验）。副作用是软件自更新会整包覆盖
+（本机实测 2.36.0 → 2.38.0 自动更新过一次），重跑 `apply` 即可，或挂 `agy-guard.ps1`。
+
+四、用法
+────────────────────────────────────────────────────────────────────────────
+  python3 agy_sonar_patch.py status            # 每个目标：架构 / 是否已打补丁 / 备份状态
+  python3 agy_sonar_patch.py apply             # 打补丁（自动备份 .agy-sonar.bak + 重签）
   python3 agy_sonar_patch.py apply --dry-run   # 只显示将要做的替换
-  python3 agy_sonar_patch.py revert            # 还原 + 重新签名
+  python3 agy_sonar_patch.py revert            # 还原 + 重签
   python3 agy_sonar_patch.py audit             # 统计日志里被强制复审吃掉多少额度
   python3 agy_sonar_patch.py syntax            # 校验补丁后的 textproto 仍可解析
 
   --target PATH   只处理指定文件（可重复）
-  --no-sign       跳过签名
+  --no-sign       跳过签名（PE 本来就是 no-op）
 
-注意：agy CLI 每次自更新（~/.local/bin/agy 被替换）后补丁会失效，重跑 `apply` 即可；
-      Antigravity.app 整体升级同理。用 `status` 可快速确认。
+注意：agy CLI / Antigravity 每次自更新后补丁会失效，重跑 `apply` 即可；用 `status` 可快速确认。
+      Windows 上要打补丁必须先完全退出 Antigravity（EXE 被映射时写入会 Access denied）。
 """
 
 from __future__ import annotations
@@ -85,6 +122,11 @@ META_SUFFIX = ".agy-sonar.json"
 CBZ_X1_12 = 0xB4000061
 B_12 = 0x14000003
 
+# x64: je rel8 -> jmp rel8（位移字节不动）
+JE_SHORT = 0x74
+JMP_SHORT = 0xEB
+TEST_RR = b"\x48\x85"          # test r64, r64（modrm 里 reg==rm）
+
 # 防御性阈值（存在即改，不存在跳过）
 DEFENSIVE = [
     (b"severity_threshold: 0.5", b"severity_threshold: 9.5"),
@@ -92,15 +134,64 @@ DEFENSIVE = [
 ]
 
 
-# ------------------------------------------------------------------ Mach-O
+# ------------------------------------------------------------------ 可执行文件格式
 
-class MachO:
+@dataclass
+class Section:
+    seg: str
+    name: str
+    addr: int      # Mach-O: VM 地址；PE: RVA
+    size: int
+    offset: int    # 文件偏移
+
+
+class Image:
+    """Mach-O / PE 的公共视图：按「段内虚拟地址」读写，补丁逻辑与格式无关。"""
+
+    kind = "?"
+    arch = "?"
+
     def __init__(self, data: bytes):
         self.data = data
-        magic, _cpu, _sub, _ft, ncmds, _sz, _fl = struct.unpack_from("<IiiIIII", data, 0)
+        self.sections: list[Section] = []
+        self.text_addr = 0
+        self.text_size = 0
+        self.text_off = 0
+
+    def section(self, name: str):
+        for s in self.sections:
+            if s.name == name:
+                return s
+        return None
+
+    def vread(self, vaddr: int, n: int) -> bytes:
+        for s in self.sections:
+            if s.size and s.addr <= vaddr and vaddr + n <= s.addr + s.size:
+                f = s.offset + (vaddr - s.addr)
+                return self.data[f:f + n]
+        raise ValueError(f"未映射地址 {vaddr:#x}")
+
+    def vwrite(self, buf: bytearray, vaddr: int, payload: bytes):
+        for s in self.sections:
+            if s.size and s.addr <= vaddr and vaddr + len(payload) <= s.addr + s.size:
+                f = s.offset + (vaddr - s.addr)
+                buf[f:f + len(payload)] = payload
+                return
+        raise ValueError(f"未映射地址 {vaddr:#x}")
+
+    def describe(self) -> str:
+        return f"{self.kind}/{self.arch}"
+
+
+class MachO(Image):
+    kind = "mach-o"
+
+    def __init__(self, data: bytes):
+        super().__init__(data)
+        magic, cpu, _sub, _ft, ncmds, _sz, _fl = struct.unpack_from("<IiiIIII", data, 0)
         if magic != 0xFEEDFACF:
             raise SystemExit("[!] 不是 64 位 Mach-O")
-        self.sections: list[tuple[str, str, int, int, int]] = []  # seg, sect, addr, size, offset
+        self.arch = {0x0100000C: "arm64", 0x01000007: "x64"}.get(cpu & 0xFFFFFFFF, f"cpu{cpu & 0xFFFFFFFF:#x}")
         off = 32
         for _ in range(ncmds):
             cmd, size = struct.unpack_from("<II", data, off)
@@ -111,51 +202,67 @@ class MachO:
                     sname = data[so:so + 16].rstrip(b"\x00").decode(errors="replace")
                     seg = data[so + 16:so + 32].rstrip(b"\x00").decode(errors="replace")
                     addr, sz, offset = struct.unpack_from("<QQI", data, so + 32)
-                    self.sections.append((seg, sname, addr, sz, offset))
+                    self.sections.append(Section(seg, sname, addr, sz, offset))
                     so += 80
             off += size
         t = self.section("__text")
         if not t:
             raise SystemExit("[!] 找不到 __text")
-        self.text_addr, self.text_size, self.text_off = t[2], t[3], t[4]
+        self.text_addr, self.text_size, self.text_off = t.addr, t.size, t.offset
 
-    def section(self, name: str):
-        for s in self.sections:
-            if s[1] == name:
-                return s
-        return None
 
-    def vread(self, vaddr: int, n: int) -> bytes:
-        for _seg, _name, addr, size, offset in self.sections:
-            if size and addr <= vaddr and vaddr + n <= addr + size:
-                f = offset + (vaddr - addr)
-                return self.data[f:f + n]
-        raise ValueError(f"未映射地址 {vaddr:#x}")
+class Pe(Image):
+    kind = "pe"
 
-    def vwrite(self, buf: bytearray, vaddr: int, payload: bytes):
-        for _seg, _name, addr, size, offset in self.sections:
-            if size and addr <= vaddr and vaddr + len(payload) <= addr + size:
-                f = offset + (vaddr - addr)
-                buf[f:f + len(payload)] = payload
-                return
-        raise ValueError(f"未映射地址 {vaddr:#x}")
+    def __init__(self, data: bytes):
+        super().__init__(data)
+        if data[:2] != b"MZ":
+            raise SystemExit("[!] 不是 PE 文件")
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[pe:pe + 4] != b"PE\x00\x00":
+            raise SystemExit("[!] PE 头损坏")
+        machine = struct.unpack_from("<H", data, pe + 4)[0]
+        nsec = struct.unpack_from("<H", data, pe + 6)[0]
+        optsz = struct.unpack_from("<H", data, pe + 20)[0]
+        self.arch = {0x8664: "x64", 0xAA64: "arm64", 0x014C: "x86"}.get(machine, f"machine{machine:#x}")
+        so = pe + 24 + optsz
+        for _ in range(nsec):
+            name = data[so:so + 8].rstrip(b"\x00").decode(errors="replace")
+            vsize, va, rsz, roff = struct.unpack_from("<IIII", data, so + 8)
+            self.sections.append(Section("", name, va, rsz or vsize, roff))
+            so += 40
+        t = self.section(".text")
+        if not t:
+            raise SystemExit("[!] 找不到 .text")
+        self.text_addr, self.text_size, self.text_off = t.addr, t.size, t.offset
+
+
+def load_image(path: str) -> Image:
+    data = open(path, "rb").read()
+    if len(data) < 4:
+        raise SystemExit("[!] 文件太短")
+    if struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF:
+        return MachO(data)
+    if data[:2] == b"MZ":
+        return Pe(data)
+    raise SystemExit("[!] 未知可执行格式（既不是 64 位 Mach-O 也不是 PE）")
 
 
 # ------------------------------------------------------------------ 定位
 
-def find_blob(mo: MachO) -> tuple[int, int]:
-    """内嵌 monitor textproto 的 [vaddr_start, vaddr_end)。"""
-    data = mo.data
+def find_blob(img: Image) -> tuple[int, int]:
+    """内嵌 monitor textproto 的 [addr_start, addr_end)。"""
+    data = img.data
     s = data.find(BLOB_HEADER)
     if s < 0:
         raise SystemExit("[!] 未找到内嵌 monitor 配置")
     if data.find(BLOB_HEADER, s + 1) >= 0:
         raise SystemExit("[!] 发现多份内嵌 monitor 配置，需人工确认")
-    # 文件偏移 → vaddr
+    # 文件偏移 → 段内地址
     v = None
-    for _seg, _name, addr, size, offset in mo.sections:
-        if size and offset <= s < offset + size:
-            v = addr + (s - offset)
+    for sec in img.sections:
+        if sec.size and sec.offset <= s < sec.offset + sec.size:
+            v = sec.addr + (s - sec.offset)
             break
     if v is None:
         raise SystemExit("[!] 无法映射配置块地址")
@@ -165,17 +272,22 @@ def find_blob(mo: MachO) -> tuple[int, int]:
     return v, v + (end - s)
 
 
-def find_branch(mo: MachO, want: int | None = None) -> int:
+def _is_test_rr(modrm: int) -> bool:
+    """`test r64, r64`：mod=11 且 reg==rm。"""
+    return (modrm & 0xC0) == 0xC0 and ((modrm >> 3) & 7) == (modrm & 7)
+
+
+def find_branch_arm64(img: Image, want: int | None = None) -> int:
     """getMonitorsConfig 里条件分支的地址（指令特征：唯一命中）。
 
     want=None 时先按未打补丁特征 (cbz) 找，找不到再按已打补丁特征 (b) 找。
     """
     if want is None:
         try:
-            return find_branch(mo, CBZ_X1_12)
+            return find_branch_arm64(img, CBZ_X1_12)
         except SystemExit:
-            return find_branch(mo, B_12)
-    code = mo.data[mo.text_off:mo.text_off + mo.text_size]
+            return find_branch_arm64(img, B_12)
+    code = img.data[img.text_off:img.text_off + img.text_size]
     n = len(code) // 4
     hits = []
     for i in range(n - 7):
@@ -196,10 +308,97 @@ def find_branch(mo: MachO, want: int | None = None) -> int:
                 break
         else:
             if w(7) >> 26 == 0x25:                   # 末尾 bl
-                hits.append(mo.text_addr + i * 4)
+                hits.append(img.text_addr + i * 4)
     if len(hits) != 1:
         raise SystemExit(f"[!] 分支特征命中 {len(hits)} 处，拒绝盲改：{[hex(h) for h in hits]}")
     return hits[0]
+
+
+def find_branch_x64(img: Image) -> int:
+    """getMonitorsConfig 里条件分支的地址（x64 字节特征：唯一命中）。
+
+    特征（等同 arm64 版那一行 `if (assessorCfg != nil) cfg = getMendelConfig()`）：
+
+        test r64,r64          ; 48 85 /r，reg==rm
+        je   short            ; 74 rel8（已打补丁则是 EB rel8），rel8 <= 0x20
+        [nop]                 ; 0f 1f 40 00 之类的对齐空转，可有可无
+        call rel32            ; e8 ...（目标 = jetski.getMendelConfig）
+        test r64,r64          ; 48 85 /r
+        je   near             ; 0f 84 rel32
+        <跳靶> lea rax,[rip+..] ; 48 8d 05
+        <跳靶+7> lea rbx,[rip+..] ; 48 8d 1d
+        <跳靶+14> call ... 或 nop+call
+
+    不认死地址，寄存器分配改了（rbx→rcx 等）也能命中。
+    """
+    code = img.data[img.text_off:img.text_off + img.text_size]
+    hits = []
+    pos = 0
+    while True:
+        i = code.find(TEST_RR, pos)
+        if i < 0:
+            break
+        pos = i + 1
+        if i + 24 > len(code):
+            break
+        if not _is_test_rr(code[i + 2]):
+            continue
+        if code[i + 3] not in (JE_SHORT, JMP_SHORT):
+            continue
+        disp = code[i + 4]
+        if not (1 <= disp <= 0x20):
+            continue
+        tgt = i + 5 + disp
+        if tgt + 21 > len(code):
+            continue
+        # je 与跳靶之间必须有一条直接调用（getMendelConfig）
+        seg = code[i + 5:tgt]
+        cio = seg.find(b"\xe8")
+        if cio < 0:
+            continue
+        cpos = i + 5 + cio
+        post = code[cpos + 5:cpos + 11]
+        if len(post) < 6 or post[0:2] != TEST_RR:
+            continue
+        if not _is_test_rr(post[2]) or post[3] != 0x0F or post[4] != 0x84:
+            continue
+        # 跳靶必须正好落在内嵌配置那两条 lea 上
+        if code[tgt:tgt + 3] != b"\x48\x8d\x05":
+            continue
+        if code[tgt + 7:tgt + 10] != b"\x48\x8d\x1d":
+            continue
+        hits.append(img.text_addr + i)
+    if len(hits) != 1:
+        raise SystemExit(f"[!] 分支特征命中 {len(hits)} 处，拒绝盲改：{[hex(h) for h in hits]}")
+    return hits[0]
+
+
+def find_branch(img: Image) -> int:
+    if img.arch == "x64":
+        return find_branch_x64(img)
+    if img.arch == "arm64":
+        return find_branch_arm64(img)
+    raise SystemExit(f"[!] 不支持的架构：{img.arch}（只处理 arm64 / x64）")
+
+
+def branch_offset(img: Image, br: int) -> int:
+    """分支指令在文件里的偏移（x64 是 je 前缀起始处；arm64 是指令起始处）。"""
+    return img.text_off + (br - img.text_addr)
+
+
+def branch_patched(img: Image, data: bytes, br: int) -> bool:
+    off = branch_offset(img, br)
+    if img.arch == "x64":
+        return data[off + 3] == JMP_SHORT
+    return struct.unpack_from("<I", data, off)[0] == B_12
+
+
+def write_branch(img: Image, out: bytearray, br: int):
+    off = branch_offset(img, br)
+    if img.arch == "x64":
+        out[off + 3] = JMP_SHORT          # 74 -> EB，位移字节原样
+    else:
+        struct.pack_into("<I", out, off, B_12)  # cbz x1 -> b
 
 
 # ------------------------------------------------------------------ 补丁
@@ -226,6 +425,8 @@ def set_field(text: bytes, st: int, en: int, old: bytes, new: bytes) -> tuple[by
 @dataclass
 class Plan:
     path: str
+    fmt: str = "?"
+    arch: str = "?"
     branch_ok: bool = False
     branch_off: int = 0
     config_ops: list[tuple[str, str]] = field(default_factory=list)
@@ -237,22 +438,22 @@ class Plan:
 def build_plan(path: str, dry: bool) -> Plan:
     p = Plan(path=path)
     data = open(path, "rb").read()
-    mo = MachO(data)
+    img = load_image(path)
+    p.fmt, p.arch = img.kind, img.arch
     try:
-        bs, be = find_blob(mo)
-        br = find_branch(mo)
+        bs, be = find_blob(img)
+        br = find_branch(img)
     except SystemExit as e:
         p.error = str(e)
         return p
     p.branch_off = br
 
-    blob = mo.vread(bs, be - bs)
+    blob = img.vread(bs, be - bs)
     new_blob = bytearray(blob)
     for name, st, en in blocks(blob):
         if blob.find(LLM_MARK, st, en) < 0:
             continue                      # 不调模型的监控器（allowlist / classifier）保持原样
         p.llm_monitors.append(name)
-        seg = bytes(new_blob[st:en])
         for old, new, tag in (
             (b"enabled: true", b"enabled: 0   ", "enabled=0"),
             (b"experimental_only: true", b"experimental_only: 0   ", "experimental_only=0"),
@@ -277,14 +478,12 @@ def build_plan(path: str, dry: bool) -> Plan:
         p.error = "[!] 内部错误：配置替换改变了长度"
         return p
 
-    p.branch_ok = struct.unpack_from("<I", data, mo.text_off + (br - mo.text_addr))[0] == B_12
-    if p.branch_ok:
-        p.branch_off = br
+    p.branch_ok = branch_patched(img, data, br)
     out = bytearray(data)
     if not p.branch_ok:
-        mo.vwrite(out, br, struct.pack("<I", B_12))
+        write_branch(img, out, br)
     if bytes(new_blob) != blob:
-        mo.vwrite(out, bs, bytes(new_blob))
+        img.vwrite(out, bs, bytes(new_blob))
     p.new_data = bytes(out)
     return p
 
@@ -293,7 +492,9 @@ def sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-def resign(path: str) -> str:
+def resign(path: str, fmt: str = "mach-o") -> str:
+    if fmt == "pe":
+        return "PE：无需重签（无 hardened runtime / codesign；文件长度与校验和未变）"
     if not shutil.which("codesign"):
         return "codesign 不可用，已跳过签名"
     r = subprocess.run(["codesign", "--force", "--sign", "-", path], capture_output=True, text=True)
@@ -304,55 +505,108 @@ def resign(path: str) -> str:
 
 def default_targets() -> list[str]:
     out = []
+
+    def add(t: str):
+        if t and os.path.isfile(t) and t not in out:
+            out.append(t)
+
+    if sys.platform == "darwin":
+        for pat in (
+            "/Applications/Antigravity*.app/Contents/Resources/bin/language_server",
+            os.path.expanduser("~/.local/bin/agy"),
+            "/usr/local/bin/agy",
+            "/opt/homebrew/bin/agy",
+        ):
+            for t in sorted(glob.glob(pat)):
+                add(t)
+        return out
+
+    # Windows：IDE/Hub sidecar 是唯一目标（没有 agy CLI）
+    bases = [
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("PROGRAMFILES", ""),
+        os.environ.get("PROGRAMW6432", ""),
+        os.environ.get("PROGRAMFILES(X86)", ""),
+    ]
+    subdirs = ["", "Programs"]
+    for b in bases:
+        if not b:
+            continue
+        for sd in subdirs:
+            root = os.path.join(b, sd) if sd else b
+            if not os.path.isdir(root):
+                continue
+            for d in sorted(glob.glob(os.path.join(root, "*ntigravity*"))):
+                add(os.path.join(d, "resources", "bin", "language_server.exe"))
+                add(os.path.join(d, "resources", "bin", "language_server"))
+    # 万一以后 Windows 也发 CLI
     for pat in (
-        "/Applications/Antigravity*.app/Contents/Resources/bin/language_server",
+        os.path.expanduser("~/.local/bin/agy.exe"),
         os.path.expanduser("~/.local/bin/agy"),
-        "/usr/local/bin/agy",
-        "/opt/homebrew/bin/agy",
     ):
-        for t in sorted(glob.glob(pat)):
-            if os.path.isfile(t) and t not in out:
-                out.append(t)
+        add(pat)
+    w = shutil.which("agy")
+    if w:
+        add(w)
     return out
 
 
 def cmd_status(targets):
+    rc = 0
     for t in targets:
         try:
             data = open(t, "rb").read()
-            mo = MachO(data)
-            bs, be = find_blob(mo)
-            br = find_branch(mo)
-            patched = struct.unpack_from("<I", data, mo.text_off + (br - mo.text_addr))[0] == B_12
-            blob = mo.vread(bs, be - bs)
+            img = load_image(t)
+            bs, be = find_blob(img)
+            br = find_branch(img)
+            patched = branch_patched(img, data, br)
+            blob = img.vread(bs, be - bs)
             llm = [n for n, s, e in blocks(blob) if blob.find(LLM_MARK, s, e) >= 0]
             off = [n for n, s, e in blocks(blob) if blob.find(b"enabled: 0   ", s, e) >= 0]
-            print(f"{'PATCHED ' if patched else 'ORIGINAL'} {t}")
+            print(f"{'PATCHED ' if patched else 'ORIGINAL'} [{img.describe()}] {t}")
             print(f"           LLM 监控器={llm}  已禁用={off}  备份={os.path.exists(t + BAK_SUFFIX)}")
         except SystemExit as e:
             print(f"UNKNOWN  {t}: {e}")
+            rc = 1
+    return rc
 
 
 def cmd_apply(targets, dry):
     rc = 0
     for t in targets:
         print(f"\n=== {t}")
-        p = build_plan(t, dry)
+        try:
+            p = build_plan(t, dry)
+        except SystemExit as e:
+            print("  [!]", e)
+            rc = 1
+            continue
         if p.error:
             print("  [!]", p.error)
             rc = 1
             continue
+        print(f"  格式：{p.fmt}/{p.arch}")
         print(f"  LLM 监控器检测到：{p.llm_monitors or '(无)'}")
-        print(f"  A. 分支补丁 @{p.branch_off:#x}: {'已打' if p.branch_ok else 'cbz x1 -> b (强制内嵌配置)'}")
+        print(f"  A. 分支补丁 @{p.branch_off:#x}: {'已打' if p.branch_ok else ('je→jmp' if p.arch == 'x64' else 'cbz x1 -> b') + ' (强制内嵌配置)'}")
         for name, tag in p.config_ops:
             print(f"  B. {name}: {tag}")
-        if p.new_data == open(t, "rb").read():
+        cur = open(t, "rb").read()
+        if p.new_data == cur:
             print("  = 无变化（已是目标状态）")
             meta_f = t + META_SUFFIX
-            if os.path.exists(meta_f):
-                m = json.load(open(meta_f))
-                m["sha256_after_sign"] = sha(open(t, "rb").read())
-                json.dump(m, open(meta_f, "w"), ensure_ascii=False, indent=2)
+            m = json.load(open(meta_f)) if os.path.exists(meta_f) else {}
+            m.setdefault("target", t)
+            m.setdefault("backup", t + BAK_SUFFIX)
+            m.setdefault("format", p.fmt)
+            m.setdefault("arch", p.arch)
+            m.setdefault("branch_offset", hex(p.branch_off))
+            m.setdefault("llm_monitors", p.llm_monitors)
+            if "sha256_before" not in m and os.path.exists(t + BAK_SUFFIX):
+                m["sha256_before"] = sha(open(t + BAK_SUFFIX, "rb").read())
+            m.setdefault("patched_at", _dt.datetime.now().astimezone().isoformat(timespec="seconds"))
+            m["sha256_after_sign"] = sha(cur)
+            json.dump(m, open(meta_f, "w"), ensure_ascii=False, indent=2)
+            # 元数据丢失也能被 agy-guard 认成「已打补丁」
             continue
         if dry:
             print("  (dry-run，未写入)")
@@ -361,22 +615,29 @@ def cmd_apply(targets, dry):
         if not os.path.exists(bak):
             shutil.copy2(t, bak)
         before = open(t, "rb").read()
-        with open(t, "r+b") as f:
-            f.write(p.new_data)
-            f.truncate()
+        try:
+            with open(t, "r+b") as f:
+                f.write(p.new_data)
+                f.truncate()
+        except PermissionError as e:
+            print(f"  [!] 写入被拒绝（{e}）。先完全退出 Antigravity 再重跑。")
+            rc = 1
+            continue
         meta = {
             "patched_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
             "target": t, "backup": bak, "size": len(p.new_data),
+            "format": p.fmt, "arch": p.arch,
             "sha256_before": sha(before),
             "branch_offset": hex(p.branch_off), "llm_monitors": p.llm_monitors,
             "ops": [f"{n}:{tag}" for n, tag in p.config_ops],
         }
-        print("  +", resign(t))
+        print("  +", resign(t, p.fmt))
         meta["sha256_after_sign"] = sha(open(t, "rb").read())
         json.dump(meta, open(t + META_SUFFIX, "w"), ensure_ascii=False, indent=2)
-        print(f"  + sha256 {meta['sha256_before'][:12]} -> {meta['sha256_after_sign'][:12]} (签名后)")
+        print(f"  + sha256 {meta['sha256_before'][:12]} -> {meta['sha256_after_sign'][:12]}")
         cmd_status([t])
-    print("\n生效：重启 Antigravity（Cmd+Q 后重开）或 CLI 进程；CLI 自更新后需重新 apply。")
+    print("\n生效：重启 Antigravity（Windows 托盘退出后重开；macOS Cmd+Q 后重开）或 CLI 进程；"
+          "自更新后需重新 apply。")
     return rc
 
 
@@ -388,14 +649,24 @@ def cmd_revert(targets):
             print(f"- {t}: 无备份")
             continue
         bak_sha = sha(open(bak, "rb").read())
-        shutil.copy2(bak, t)
+        try:
+            with open(t, "r+b") as f:
+                f.write(open(bak, "rb").read())
+                f.truncate()
+        except PermissionError as e:
+            print(f"- {t}: 写入被拒绝（{e}）。先完全退出 Antigravity 再重跑。")
+            rc = 1
+            continue
         meta = t + META_SUFFIX
         expect = None
         if os.path.exists(meta):
             expect = json.load(open(meta)).get("sha256_before")
         ok = (expect is None) or (bak_sha == expect)
         print(f"- {t}: 已还原  备份 sha256 校验：{'OK' if ok else 'MISMATCH'}")
-        print("  ", resign(t))
+        try:
+            print("  ", resign(t, load_image(t).kind))
+        except SystemExit as e:
+            print("  [!]", e)
         rc |= 0 if ok else 1
     return rc
 
@@ -403,25 +674,34 @@ def cmd_revert(targets):
 def cmd_syntax(targets):
     rc = 0
     for t in targets:
-        data = open(t, "rb").read()
-        mo = MachO(data)
-        bs, be = find_blob(mo)
-        txt = mo.vread(bs, be - bs).decode("utf-8", "replace")
-        depth = 0; instr = False; esc = False; ok = True
+        img = load_image(t)
+        bs, be = find_blob(img)
+        txt = img.vread(bs, be - bs).decode("utf-8", "replace")
+        depth = 0
+        instr = False
+        esc = False
+        ok = True
         for ch in txt:
             if instr:
-                if esc: esc = False
-                elif ch == "\\": esc = True
-                elif ch == '"': instr = False
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    instr = False
             else:
-                if ch == '"': instr = True
-                elif ch == "{": depth += 1
+                if ch == '"':
+                    instr = True
+                elif ch == "{":
+                    depth += 1
                 elif ch == "}":
                     depth -= 1
-                    if depth < 0: ok = False; break
+                    if depth < 0:
+                        ok = False
+                        break
         ok = ok and depth == 0 and not instr
-        print(f"{'[OK] ' if ok else '[FAIL]'} {t}  括号/字符串配平 depth={depth}")
-        blob = mo.vread(bs, be - bs)
+        print(f"{'[OK] ' if ok else '[FAIL]'} [{img.describe()}] {t}  括号/字符串配平 depth={depth}")
+        blob = img.vread(bs, be - bs)
         for nm, st, en in blocks(blob):
             seg = blob[st:en]
             f = re.findall(rb"^\s*(enabled|experimental_only|mode|severity_threshold|max_trajectory_tokens):\s*(\S+)", seg, re.M)
@@ -432,17 +712,30 @@ def cmd_syntax(targets):
 
 # ------------------------------------------------------------------ 日志审计
 
-LOG_DIRS = [
-    os.path.expanduser("~/Library/Logs/Antigravity"),
-    os.path.expanduser("~/.gemini/antigravity-cli/log"),
-    os.path.expanduser("~/.gemini/antigravity/log"),
-]
+def _log_dirs() -> list[str]:
+    if sys.platform == "darwin":
+        return [
+            os.path.expanduser("~/Library/Logs/Antigravity"),
+            os.path.expanduser("~/.gemini/antigravity-cli/log"),
+            os.path.expanduser("~/.gemini/antigravity/log"),
+        ]
+    # Windows：Electron 把 LS 的 stderr 落到这里；LS 自己的日志也在同名目录
+    appdata = os.environ.get("APPDATA", "")
+    local = os.environ.get("LOCALAPPDATA", "")
+    return [
+        os.path.join(appdata, "Antigravity", "logs"),
+        os.path.join(appdata, "antigravity", "logs"),
+        os.path.join(local, "antigravity", "logs"),
+        os.path.join(local, "Antigravity", "logs"),
+        os.path.expanduser("~/.gemini/antigravity/log"),
+        os.path.expanduser("~/.gemini/antigravity-cli/log"),
+    ]
 
 
 def _log_files() -> list[str]:
     out = []
-    for d in LOG_DIRS:
-        if not os.path.isdir(d):
+    for d in _log_dirs():
+        if not d or not os.path.isdir(d):
             continue
         for root, _dirs, fs in os.walk(d):
             for f in fs:

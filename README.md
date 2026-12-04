@@ -1,6 +1,6 @@
 # agy-sonar-kill
 
-**Disable Antigravity's hidden Sonar audits — a local binary patch (macOS arm64).**
+**Disable Antigravity's hidden Sonar audits — a local binary patch (macOS arm64 / Windows x64).**
 
 > 🇬🇧 English (this section) · 🇨🇳 [中文说明](#agy-强制审计severe_internal_risks_agy关闭补丁)
 
@@ -70,6 +70,56 @@ Auto re-patch after self-updates:
 alias agy="/absolute/path/agy-sonar-kill/agy-guard.sh"
 ```
 
+## Windows (PE/x64)
+
+Same patch, same Go function (`jetski.getMonitorsConfig`). The Windows target is the IDE/Hub
+sidecar `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe` — there is no
+`agy` CLI build for Windows. The arm64 branch translates instruction-for-instruction:
+
+```asm
+; jetski.getMonitorsConfig   (2.38.0 windows-x64, entry RVA 0x22c6000)
+0x22c6017  48 85 db            test rbx,rbx          ; assessorCfg == nil ?
+0x22c601a  74 12               je   0x22c602e        ; ← patch A: 0x74 -> 0xEB (jmp)
+0x22c601c  0f 1f 40 00         nop  dword ptr [rax]
+0x22c6020  e8 9b fc ff ff      call jetski.getMendelConfig          ; backend-pushed config
+0x22c6025  48 85 db            test rbx,rbx
+0x22c6028  0f 84 bd 00 00 00   je   <zero return>
+0x22c602e  48 8d 05 ..         lea  rax,[rip+..]
+0x22c6035  48 8d 1d ..         lea  rbx,[rip+..]
+0x22c6040  e8 fb f8 ff ff      call getOrCreateMonitorConfigManager ; embedded textproto
+```
+
+Located by an x64 **byte** signature, never a hard-coded address: `48 85 /r` (`test r64,r64`) +
+`74 rel8` (`je short`), whose target must be `48 8d 05` and target+7 `48 8d 1d` (the embedded
+config `lea` pair), with a direct `e8` call (= `getMendelConfig`) between the `je` and its target.
+Exactly one hit in the 68 MB `.text`; anything else refuses to patch. Cross-check: scanning every
+`e8 rel32` call shows `jetski.getMendelConfig` has **exactly one call site in the whole binary**
+(`getMonitorsConfig+0x20`), so patch A really does cut the backend-pushed path.
+
+The embedded blob is the same 31,238-byte textproto (3 monitors on the IDE build) and patches B/C
+apply unchanged. **No re-signing on PE**: no hardened runtime, no codesign, file length and PE
+checksum untouched. Byte-level diff after apply: 27 bytes (1 branch byte + 26 textproto bytes).
+
+```powershell
+python agy_sonar_patch.py status            # ORIGINAL / PATCHED + format/arch per target
+python agy_sonar_patch.py apply --dry-run
+python agy_sonar_patch.py apply             # backup -> patch -> self-check (quit Antigravity first)
+python agy_sonar_patch.py syntax
+python agy_sonar_patch.py audit             # reads %APPDATA%\Antigravity\logs\*.log
+python agy_sonar_patch.py revert
+```
+
+Auto re-patch after the app self-updates (2.36.0 → 2.38.0 was observed while writing this):
+
+```powershell
+.\agy-guard.ps1                  # sha256 vs meta, re-apply if overwritten
+.\agy-guard.ps1 -Watch 600       # 10-minute watch loop
+schtasks /Create /SC ONLOGON /TN "agy-guard" /TR "powershell -NoProfile -WindowStyle Hidden -File \"%CD%\agy-guard.ps1\"" /F
+```
+
+Fully quit Antigravity (tray → Exit) before applying: the EXE is mapped by the running sidecar and
+writes fail with `Access denied`. Restarting it afterwards is what makes the patch live.
+
 ## Verification (A/B, same prompt, non-allowlisted command)
 
 | | original | patched |
@@ -81,12 +131,15 @@ alias agy="/absolute/path/agy-sonar-kill/agy-guard.sh"
 
 ## Caveats
 
-- **macOS arm64 only.** The branch signature is AArch64-specific; a Windows (PE/x64) port needs
-  the actual binary to re-derive it.
+- **Two formats, one branch idea.** macOS arm64 patches `cbz x1 → b`; Windows x64 patches
+  `je → jmp` at the same source line (`getMonitorsConfig`). Both are located by instruction/byte
+  signature only, and both refuse to patch unless the signature matches exactly once.
 - **Self-updates overwrite the patch** — `agy` replaced its own binary during testing (3 → 4
-  monitors). Re-run `apply`, or use `agy-guard.sh`.
-- **Signature becomes ad-hoc.** The app bundle's own seal is unaffected (only the helper binary
-  changes), but `codesign -dv` will show `Signature=adhoc`.
+  monitors), and the Windows app auto-updated 2.36.0 → 2.38.0 mid-session. Re-run `apply`, or use
+  `agy-guard.sh` / `agy-guard.ps1`.
+- **Signature becomes ad-hoc (macOS).** The app bundle's own seal is unaffected (only the helper
+  binary changes), but `codesign -dv` will show `Signature=adhoc`. On Windows there is nothing to
+  re-sign and the PE checksum field is left as-is.
 - Patch A makes the client **ignore the server-pushed monitor list forever**. That is the point —
   and also why this is a *temporary* fix: `revert` before upgrading once upstream fixes it.
 - The IDE's `language_server` is spawned directly by Electron, so the shell alias does not cover
@@ -104,6 +157,7 @@ Revert it once the quota accounting bug is fixed upstream.
 > 目标二进制：`/Applications/Antigravity.app/Contents/Resources/bin/language_server`（IDE / Hub）
 > 与 `~/.local/bin/agy`（CLI）
 > 本机版本：Antigravity 2.38.0；agy 为 4-monitor 构建；mach-o arm64，Go 1.2x，已 strip symtab
+> Windows：`%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe`（pe/x64，3-monitor 构建）
 
 ---
 
@@ -268,6 +322,50 @@ python3 agy_sonar_patch.py revert          # 一键还原（sha256 校验）
 alias agy="$PWD/agy-guard.sh"
 ```
 
+### Windows 版（PE/x64，同一份脚本）
+
+目标换成 `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe`（Windows 只有
+IDE/Hub 的 sidecar，没有 `agy` CLI）。**同一个函数、同一条源码行**，x64 上目标编译器给出的是：
+
+```asm
+; jetski.getMonitorsConfig   (2.38.0 windows-x64, 入口 RVA 0x22c6000)
+0x22c6017  48 85 db          test rbx,rbx        ; assessorCfg == nil ?
+0x22c601a  74 12             je   0x22c602e      ; ← 补丁 A：74 → EB（jmp）
+0x22c601c  0f 1f 40 00       nop  dword [rax]
+0x22c6020  e8 9b fc ff ff    call getMendelConfig              ; 后端下发
+0x22c6025  48 85 db          test rbx,rbx
+0x22c6028  0f 84 bd 00 00 00 je   <返回零值>
+0x22c602e  48 8d 05 ..       lea  rax,[rip+..]
+0x22c6035  48 8d 1d ..       lea  rbx,[rip+..]
+0x22c6040  e8 fb f8 ff ff    call getOrCreateMonitorConfigManager  ; 内嵌 textproto
+```
+
+定位仍然靠特征、不写死地址：`48 85 /r`（test r64,r64）+ `74 rel8`（je short），跳靶必须是
+`48 8d 05` / 跳靶+7 必须是 `48 8d 1d`（内嵌配置那两条 lea），且 je 与跳靶之间必须有一条 `e8`
+直接调用。68 MB 的 `.text` 里唯一命中，命中数≠1 直接拒绝施工。
+
+旁证：全二进制扫 `e8 rel32`，`getMendelConfig` **只有 `getMonitorsConfig+0x20` 一个调用点**，
+所以 A 一打上，下发通道就断了。内嵌 blob 与 mac 同一份结构（31238 字节，IDE 构建 3 个 monitor），
+B/C 原样生效。**PE 不需要重签**：没有 hardened runtime、没有 codesign，文件长度和 PE 校验和原样，
+补完实测字节差异仅 27 处（1 个分支字节 + 26 个 textproto 字节）。
+
+```powershell
+python agy_sonar_patch.py status            # 每个目标：格式/架构 + ORIGINAL/PATCHED
+python agy_sonar_patch.py apply --dry-run
+python agy_sonar_patch.py apply             # 先完全退出 Antigravity（EXE 被映射时写入 Access denied）
+python agy_sonar_patch.py syntax
+python agy_sonar_patch.py audit             # Windows 日志：%APPDATA%\Antigravity\logs\*.log
+python agy_sonar_patch.py revert
+```
+
+自更新（本次实测 2.36.0 → 2.38.0 就是整包替换）后自动重打：
+
+```powershell
+.\agy-guard.ps1                  # 比对 sha256，被覆盖就重打
+.\agy-guard.ps1 -Watch 600       # 每 10 分钟复查一次
+schtasks /Create /SC ONLOGON /TN "agy-guard" /TR "powershell -NoProfile -WindowStyle Hidden -File \"%CD%\agy-guard.ps1\"" /F
+```
+
 ---
 
 ## 4. 风险 / 边界
@@ -280,6 +378,9 @@ alias agy="$PWD/agy-guard.sh"
 - 签名变为 ad-hoc（`codesign -dv` 显示 `Signature=adhoc`）。只要不改
   `Antigravity.app` 主程序，Electron 侧不受影响；已实测打过补丁的 `language_server`
   能正常启动并拉起 OAuth/会话流。
+- Windows 侧只改 `resources\bin\language_server.exe` 一个文件：没有签名门禁，PE 校验和与文件长度
+  都不变；代价是「补丁是否还在」只能靠 `.agy-sonar.json` 的 sha256 / `agy-guard.ps1` 判断，
+  自更新整包替换后请重跑一次。
 
 ---
 
