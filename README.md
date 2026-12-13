@@ -36,7 +36,7 @@ Because `dependency_config.severity_threshold` is set to `0.1` on a 0–10 scale
 
 ## Supported Targets
 
-Tested against **Antigravity 2.38.0** (Go 1.2x binaries with stripped symbol tables).
+Tested against **Antigravity 2.38.0 / 2.39.0** (legacy, embedded list) and **2.40.0** (stub, server-push only), on macOS arm64 and Windows x64 (Go 1.2x binaries with stripped symbol tables).
 
 | Platform | Component | Default Binary Path | Format / Arch | Re-signing |
 | --- | --- | --- | --- | --- |
@@ -73,9 +73,13 @@ a nil error, so **no monitor is ever constructed**, whatever the server sends.
 > backend was not pushing any list, so observable behaviour was unchanged. If commands start
 > asking for confirmation, `revert` or raise `permissionPreset`.
 >
-> **Windows:** `stub` is currently derived for macOS arm64 only. A PE/x64 build without an
-> embedded list needs its own entry stub re-derived from a real binary — the script refuses
-> instead of guessing.
+> **Windows (2.40.0, PE/x64):** derived and verified — entry RVA `0x2f6e420`, branch RVA
+> `0x2f6e437`, stub overwrites the 14-byte prologue with
+> `31 C0 31 DB 31 C9 C3` + NOPs (`xor eax,eax / xor ebx,ebx / xor ecx,ecx / ret` → nil slice,
+> nil error). Entry is found by backtracking from the branch signature to Go's stack-check head
+> (`49 3b 66 10` + `0f 86 rel32` + `55 48 89 e5`), distance capped at `0x60` bytes so it can never
+> land in the neighbouring function. Byte diff after apply: 14 bytes; the patched sidecar still
+> boots (`initialized server successfully`).
 
 ### Repository Layout
 
@@ -102,8 +106,11 @@ nil error，**任何监控器都不会被构造**，服务端发什么都不管�
 > 一起消失。实测 2.40 时服务端并未下发清单，所以行为看不出变化；如果发现命令开始频繁要
 > 确认，`revert` 或把 `permissionPreset` 调回 TURBO。
 >
-> **Windows**：`stub` 目前只推导了 macOS arm64。PE/x64 在没有内嵌清单的版本上需要重新推导
-> 入口桩，脚本会明确拒绝而不是瞎猜。
+> **Windows（2.40.0，PE/x64）**：已推导并验证 —— 入口 RVA `0x2f6e420`、分支 RVA `0x2f6e437`，
+> 桩写 `31 C0 31 DB 31 C9 C3` + NOP，覆盖 14 字节 prologue（`xor eax/ebx/ecx` + `ret`
+> → nil slice、nil error）。入口由「分支回溯 + `49 3b 66 10` / `0f 86 rel32` / `55 48 89 e5`
+> 栈检查头」定位，距离限制 ≤ `0x60` 字节，绝不会落到隔壁函数。实测字节差异 14 处，
+> 补丁后 sidecar 正常启动（`initialized server successfully`）。
 
 ```text
 agy-sonar-kill/

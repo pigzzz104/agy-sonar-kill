@@ -76,7 +76,41 @@ severe_internal_risks_agy）。
 
 PE 不需要重签：没有 mach-o hardened runtime，也没有 codesign；文件长度、区块布局全部不变，
 校验和字段原样保留（Windows 对普通 EXE 不校验）。副作用是软件自更新会整包覆盖
-（本机实测 2.36.0 → 2.38.0 自动更新过一次），重跑 `apply` 即可，或挂 `agy-guard.ps1`。
+（本机实测 2.36.0 → 2.38.0、2.39.0 → 2.40.0 各自动更新过一次），重跑 `apply` 即可，或挂 `agy-guard.ps1`。
+
+三之二、2.40+ 的 stub 模式（Windows x64 版，2026-12 实测 2.40.0）
+────────────────────────────────────────────────────────────────────────────
+2.40 起 Google 把内嵌监控器清单**整段删了**：`sir_flash_lite` / `severe_internal_risks_agy` /
+`agy_tool_safety` 在二进制里 0 命中，`monitor_config.proto` 的 blob 也没了；只剩框架
+（`MonitorsConfig` / `jetski.getMonitorsConfig` / `jetski.getMendelConfig`）—— 跑不跑审查
+完全由服务端下发决定。于是 legacy 的 B/C 无处可改，改成**入口桩**：让
+`getMonitorsConfig()` 恒返回空。
+
+  ; 2.40.0 windows-x64, entry RVA 0x2f6e420, 分支 RVA 0x2f6e437
+  +0x00: 49 3b 66 10            cmp rsp,[r14+0x10]     ┐
+  +0x04: 0f 86 e7 00 00 00      jbe  <morestack>       │ ← 桩覆盖这 14 字节
+  +0x0a: 55                     push rbp               │
+  +0x0b: 48 89 e5               mov  rbp,rsp           ┘
+  +0x0e: 48 83 ec 38            sub  rsp,0x38          ← 不碰
+  ...
+  +0x17: 48 85 db               test rbx,rbx           ← 分支特征起点（与 2.38 完全一致）
+  +0x1a: 74 12                  je   0x2e
+  +0x20: e8 .. .. .. ..         call jetski.getMendelConfig   ← 全二进制唯一调用点
+
+  桩字节（7 字节 + 7 个 0x90 补到 prologue 末尾）：
+      31 C0        xor eax,eax        ← 三字返回 = rax/rbx/rcx
+      31 DB        xor ebx,ebx
+      31 C9        xor ecx,ecx
+      C3           ret
+  = 返回 (nil, nil, nil) = nil slice + nil error → 任何监控器都不会被构造。
+
+入口定位：从分支地址往回最多 0x400 字节找 Go 唯一栈检查头 `49 3b 66 10` + `0f 86 rel32`
+（或短跳 `76 rel8`）+ `55 48 89 e5`，并强制「入口 ↔ 分支距离 ≤ 0x60 字节」，防止撞到隔壁函数；
+已打桩时改按桩字节识别（此时栈检查已被覆盖），所以 status/apply 可重复执行。
+旁证：调用方（0x2f73160 包装 → 0x2f6a800 / 0x2f6ab73）只把返回值当 slice 用（`rax` 存栈、
+`rbx` 只做 nil 判断后回传，无解引用），与 arm64 的 3 寄存器桩同一语义。
+
+实测：字节差异 14 处；补丁后 sidecar 正常启动（`initialized server successfully`）。
 
 四、用法
 ────────────────────────────────────────────────────────────────────────────
@@ -132,6 +166,13 @@ STUB_WORDS = (0xAA1F03E0, 0xAA1F03E1, 0xAA1F03E2, 0xD65F03C0)  # mov x0,#0 / mov
 STUB_BYTES = b"".join(w.to_bytes(4, "little") for w in STUB_WORDS)
 STACK_LDR = 0xF9400B90   # ldr x16, [x28, #0x10]   ← Go 函数入口的栈检查
 STACK_CMP = 0xEB3063FF   # cmp sp, x16
+
+# 2.40+ x64 桩：让 getMonitorsConfig 入口直接返回零值（slice=nil, err=nil）然后 ret。
+# Go x64 ABI 三字返回 = rax/rbx/rcx；xor + ret 共 7 字节，后面用 0x90 补齐到 prologue 末尾。
+STUB_X64 = b"\x31\xc0\x31\xdb\x31\xc9\xc3"       # xor eax,eax / xor ebx,ebx / xor ecx,ecx / ret
+X64_CHECK = b"\x49\x3b\x66\x10"                  # cmp rsp, [r14+0x10]
+X64_JBE_NEAR = b"\x0f\x86"                       # jbe rel32 → morestack
+X64_PUSH_RBP = b"\x55\x48\x89\xe5"               # push rbp / mov rbp, rsp
 
 # 防御性阈值（存在即改，不存在跳过）
 DEFENSIVE = [
@@ -425,6 +466,57 @@ def find_entry_arm64(img: Image, branch_v: int) -> tuple[int, bool]:
     raise SystemExit("[!] 未能回溯到 getMonitorsConfig 入口，拒绝盲改")
 
 
+def _x64_prologue_len(img: Image, entry: int) -> int | None:
+    """Go x64 函数入口 prologue 长度（到 `mov rbp,rsp` 为止）；不匹配返回 None。"""
+    try:
+        head = img.vread(entry, 16)
+    except ValueError:
+        return None
+    if not head.startswith(X64_CHECK):
+        return None
+    if head[4:6] == X64_JBE_NEAR:         # jbe rel32（morestack 较远）
+        off = 10
+    elif head[4] == 0x76:                 # jbe rel8
+        off = 6
+    else:
+        return None
+    if head[off:off + len(X64_PUSH_RBP)] != X64_PUSH_RBP:
+        return None
+    return off + len(X64_PUSH_RBP)
+
+
+def find_entry_x64(img: Image, branch_v: int) -> tuple[int, bool]:
+    """从分支地址回溯 getMonitorsConfig 入口（x64），返回 (入口, 是否已打桩)。
+
+    已打桩时栈检查被桩覆盖：先按桩特征找，否则按 Go 唯一的栈检查头回溯；
+    两者都要求落在分支前 0x60 字节内，防止撞到隔壁函数。
+    """
+    lo = max(img.text_addr, branch_v - 0x400)
+    win = img.vread(lo, branch_v - lo)
+    s = win.rfind(STUB_X64)
+    k = win.rfind(X64_CHECK)
+    if s >= 0 and 0 < branch_v - (lo + s) <= 0x60 and (k < 0 or s > k):
+        return lo + s, True
+    if k < 0:
+        raise SystemExit("[!] 未能回溯到 getMonitorsConfig 入口（无 Go 栈检查头），拒绝盲改")
+    entry = lo + k
+    if not 0 < branch_v - entry <= 0x60:
+        raise SystemExit(f"[!] 入口回溯距离异常（{branch_v - entry:#x}），拒绝盲改")
+    if _x64_prologue_len(img, entry) is None:
+        raise SystemExit("[!] 入口不是 Go 标准 prologue（cmp rsp,[r14+0x10] / jbe / push rbp / mov rbp,rsp），拒绝盲改")
+    return entry, False
+
+
+def stub_bytes(img: Image, entry: int) -> bytes:
+    """该入口要写入的桩字节：长度正好到 prologue 末尾（x64），arm64 固定 16 字节。"""
+    if img.arch == "x64":
+        n = _x64_prologue_len(img, entry) or len(STUB_X64)
+        if n > len(STUB_X64):
+            return STUB_X64 + b"\x90" * (n - len(STUB_X64))
+        return STUB_X64
+    return STUB_BYTES
+
+
 # ------------------------------------------------------------------ 补丁
 
 def blocks(blob: bytes):
@@ -479,17 +571,20 @@ def build_plan(path: str, dry: bool) -> Plan:
 
     # ---- >=2.40：官方移除内嵌清单，只剩服务端下发 → 让函数直接返回空
     if bs is None:
-        if img.arch != "arm64":
-            p.error = ("[!] 本版本无内嵌清单（>=2.40），而 stub 模式目前只推导了 macOS arm64；"
-                       f"{img.kind}/{img.arch} 需要在真实二进制上重新推导入口桩，拒绝盲改")
-            return p
         p.mode = "stub"
-        entry, done = find_entry_arm64(img, br)
+        if img.arch == "x64":
+            entry, done = find_entry_x64(img, br)
+        elif img.arch == "arm64":
+            entry, done = find_entry_arm64(img, br)
+        else:
+            p.error = ("[!] 本版本无内嵌清单（>=2.40），而 stub 模式只有 macos arm64 与 windows x64 两套；"
+                       f"{img.kind}/{img.arch} 需要重新推导入口桩，拒绝盲改")
+            return p
         p.entry_off = entry
         p.branch_ok = done
         out = bytearray(data)
         if not done:
-            img.vwrite(out, entry, STUB_BYTES)
+            img.vwrite(out, entry, stub_bytes(img, entry))
         p.new_data = bytes(out)
         return p
 
@@ -613,7 +708,7 @@ def cmd_status(targets):
             continue
         print(f"{'PATCHED ' if p.branch_ok else 'ORIGINAL'} [{p.fmt}/{p.arch}] {t}")
         if p.mode == "stub":
-            print(f"           模式=stub（>=2.40 无内嵌清单）  入口={p.entry_off:#x}"
+            print(f"           模式=stub（>=2.40 无内嵌清单，入口桩）  入口={p.entry_off:#x}"
                   f"  备份={os.path.exists(t + BAK_SUFFIX)}")
         else:
             blob = None
@@ -647,8 +742,10 @@ def cmd_apply(targets, dry):
         print(f"  格式：{p.fmt}/{p.arch}")
         if p.mode == "stub":
             print("  模式：stub（>=2.40 已移除内嵌清单，仅服务端下发）")
+            what = ("xor eax,ebx,ecx + ret（三字返回全零 = nil slice + nil error）"
+                    if p.arch == "x64" else "mov x0/x1/x2 + ret（nil slice + nil error）")
             print(f"  A. getMonitorsConfig 入口 @{p.entry_off:#x}: "
-                  f"{'已打（恒返回空）' if p.branch_ok else '写入 mov/mov/mov/ret → 恒返回空监控器'}")
+                  f"{'已打（恒返回空）' if p.branch_ok else '写入 ' + what}")
         else:
             print("  模式：legacy（内嵌清单仍在）")
             print(f"  LLM 监控器检测到：{p.llm_monitors or '(无)'}")
