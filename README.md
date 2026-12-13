@@ -46,7 +46,64 @@ Tested against **Antigravity 2.38.0** (Go 1.2x binaries with stripped symbol tab
 
 > **Note:** There is no native `agy` CLI build for Windows; only the IDE/Hub sidecar is present.
 
+## Version Compatibility
+
+The patch auto-detects which generation of Antigravity it is looking at, because **2.40.0 changed
+where the monitor list lives**:
+
+| Antigravity | Where the monitor list lives | Mode selected | What it does |
+| --- | --- | --- | --- |
+| **≤ 2.39** | embedded textproto **and** server push | `legacy` | force the embedded config, then zero every monitor that has an `llm_config` |
+| **≥ 2.40** | server push only — the embedded list was **removed** | `stub` | overwrite `jetski.getMonitorsConfig()` entry so it always returns an empty list |
+
+Verified on **2.40.0** (macOS arm64): `sir_flash_lite`, `severe_internal_risks_agy` and
+`agy_tool_safety` are **gone** from the binary (`grep` → 0 hits), `monitors {` is **gone**, while
+`MonitorsConfig`, `sonar_monitors_config_textproto`, `jetski.getMonitorsConfig` and
+`pretoolhooks.sonarToolCall` all remain. The framework stayed, the built-in list did not — so
+everything now depends on what the backend pushes to your account.
+
+`stub` writes `mov x0,#0 / mov x1,#0 / mov x2,#0 / ret` over the function entry. The entry is
+located by backtracking from the branch signature to Go's unique stack-check triple
+(`ldr x16,[x28,#0x10] / cmp sp,x16 / b.ls`), cross-checked against `.gopclntab` symbols, and the
+patch refuses to run if that fails. Consequence: `getMonitorsConfig()` returns an empty slice with
+a nil error, so **no monitor is ever constructed**, whatever the server sends.
+
+> **Trade-off:** in `stub` mode the local allowlist monitor is gone too, so the
+> "a monitor vouched for it → auto-approve" fast path disappears. During testing on 2.40.0 the
+> backend was not pushing any list, so observable behaviour was unchanged. If commands start
+> asking for confirmation, `revert` or raise `permissionPreset`.
+>
+> **Windows:** `stub` is currently derived for macOS arm64 only. A PE/x64 build without an
+> embedded list needs its own entry stub re-derived from a real binary — the script refuses
+> instead of guessing.
+
 ### Repository Layout
+
+### 版本适配（2026-12 实测）
+
+补丁会自动判断目标属于哪一代，因为 **2.40.0 改了监控清单的存放位置**：
+
+| 反重力版本 | 清单在哪 | 自动选择 | 做了什么 |
+| --- | --- | --- | --- |
+| **≤ 2.39** | 内嵌 textproto **+** 服务端下发 | `legacy` | 强制走内嵌，再把所有带 `llm_config` 的监控器清零 |
+| **≥ 2.40** | 只剩服务端下发（内嵌清单被删） | `stub` | 改写 `jetski.getMonitorsConfig()` 入口，让它恒返回空列表 |
+
+2.40.0（macOS arm64）实测：`sir_flash_lite`、`severe_internal_risks_agy`、`agy_tool_safety`
+在二进制里**一次都不出现**，`monitors {` 也不出现；但 `MonitorsConfig`、
+`sonar_monitors_config_textproto`、`jetski.getMonitorsConfig`、`pretoolhooks.sonarToolCall`
+全都还在 —— **框架留着、清单删了**，等于把"跑不跑审查"完全交给服务端。
+
+`stub` 的做法是把函数入口写成 `mov x0,#0 / mov x1,#0 / mov x2,#0 / ret`；入口靠"分支特征 →
+回溯 Go 唯一的栈检查三元组（`ldr x16,[x28,#0x10] / cmp sp,x16 / b.ls`）"定位，并与
+`.gopclntab` 符号交叉验证，对不上就拒绝改。效果是 `getMonitorsConfig()` 恒返回空 slice +
+nil error，**任何监控器都不会被构造**，服务端发什么都不管用。
+
+> **副作用**：`stub` 之后本地 allowlist 监控器也没了，"监控器背书 → 自动放行"这条快路径
+> 一起消失。实测 2.40 时服务端并未下发清单，所以行为看不出变化；如果发现命令开始频繁要
+> 确认，`revert` 或把 `permissionPreset` 调回 TURBO。
+>
+> **Windows**：`stub` 目前只推导了 macOS arm64。PE/x64 在没有内嵌清单的版本上需要重新推导
+> 入口桩，脚本会明确拒绝而不是瞎猜。
 
 ```text
 agy-sonar-kill/

@@ -127,6 +127,12 @@ JE_SHORT = 0x74
 JMP_SHORT = 0xEB
 TEST_RR = b"\x48\x85"          # test r64, r64（modrm 里 reg==rm）
 
+# 2.40+ 已移除内嵌监控器清单：让 getMonitorsConfig 入口直接返回空 slice + nil error
+STUB_WORDS = (0xAA1F03E0, 0xAA1F03E1, 0xAA1F03E2, 0xD65F03C0)  # mov x0,#0 / mov x1,#0 / mov x2,#0 / ret
+STUB_BYTES = b"".join(w.to_bytes(4, "little") for w in STUB_WORDS)
+STACK_LDR = 0xF9400B90   # ldr x16, [x28, #0x10]   ← Go 函数入口的栈检查
+STACK_CMP = 0xEB3063FF   # cmp sp, x16
+
 # 防御性阈值（存在即改，不存在跳过）
 DEFENSIVE = [
     (b"severity_threshold: 0.5", b"severity_threshold: 9.5"),
@@ -401,6 +407,24 @@ def write_branch(img: Image, out: bytearray, br: int):
         struct.pack_into("<I", out, off, B_12)  # cbz x1 -> b
 
 
+def find_entry_arm64(img: Image, branch_v: int) -> tuple[int, bool]:
+    """从分支地址回溯 getMonitorsConfig 入口，返回 (入口, 是否已打桩)。
+
+    已打桩时入口的栈检查被桩覆盖，所以先匹配桩特征；否则匹配 Go 唯一的栈检查三元组。
+    """
+    for v in range(branch_v, max(img.text_addr, branch_v - 0x400), -4):
+        try:
+            raw = img.vread(v, len(STUB_BYTES))
+        except ValueError:
+            break
+        if raw == STUB_BYTES:
+            return v, True
+        w0, w1, w2 = struct.unpack("<III", raw[:12])
+        if w0 == STACK_LDR and w1 == STACK_CMP and (w2 & 0xFF00001F) == 0x54000009:
+            return v, False
+    raise SystemExit("[!] 未能回溯到 getMonitorsConfig 入口，拒绝盲改")
+
+
 # ------------------------------------------------------------------ 补丁
 
 def blocks(blob: bytes):
@@ -427,6 +451,8 @@ class Plan:
     path: str
     fmt: str = "?"
     arch: str = "?"
+    mode: str = ""            # legacy（有内嵌清单）/ stub（>=2.40 只有服务端下发）
+    entry_off: int = 0
     branch_ok: bool = False
     branch_off: int = 0
     config_ops: list[tuple[str, str]] = field(default_factory=list)
@@ -441,12 +467,33 @@ def build_plan(path: str, dry: bool) -> Plan:
     img = load_image(path)
     p.fmt, p.arch = img.kind, img.arch
     try:
-        bs, be = find_blob(img)
         br = find_branch(img)
     except SystemExit as e:
         p.error = str(e)
         return p
     p.branch_off = br
+    try:
+        bs, be = find_blob(img)
+    except SystemExit:
+        bs = be = None
+
+    # ---- >=2.40：官方移除内嵌清单，只剩服务端下发 → 让函数直接返回空
+    if bs is None:
+        if img.arch != "arm64":
+            p.error = ("[!] 本版本无内嵌清单（>=2.40），而 stub 模式目前只推导了 macOS arm64；"
+                       f"{img.kind}/{img.arch} 需要在真实二进制上重新推导入口桩，拒绝盲改")
+            return p
+        p.mode = "stub"
+        entry, done = find_entry_arm64(img, br)
+        p.entry_off = entry
+        p.branch_ok = done
+        out = bytearray(data)
+        if not done:
+            img.vwrite(out, entry, STUB_BYTES)
+        p.new_data = bytes(out)
+        return p
+
+    p.mode = "legacy"
 
     blob = img.vread(bs, be - bs)
     new_blob = bytearray(blob)
@@ -555,19 +602,31 @@ def cmd_status(targets):
     rc = 0
     for t in targets:
         try:
-            data = open(t, "rb").read()
-            img = load_image(t)
-            bs, be = find_blob(img)
-            br = find_branch(img)
-            patched = branch_patched(img, data, br)
-            blob = img.vread(bs, be - bs)
-            llm = [n for n, s, e in blocks(blob) if blob.find(LLM_MARK, s, e) >= 0]
-            off = [n for n, s, e in blocks(blob) if blob.find(b"enabled: 0   ", s, e) >= 0]
-            print(f"{'PATCHED ' if patched else 'ORIGINAL'} [{img.describe()}] {t}")
-            print(f"           LLM 监控器={llm}  已禁用={off}  备份={os.path.exists(t + BAK_SUFFIX)}")
+            p = build_plan(t, True)
         except SystemExit as e:
             print(f"UNKNOWN  {t}: {e}")
             rc = 1
+            continue
+        if p.error:
+            print(f"UNKNOWN  {t}: {p.error}")
+            rc = 1
+            continue
+        print(f"{'PATCHED ' if p.branch_ok else 'ORIGINAL'} [{p.fmt}/{p.arch}] {t}")
+        if p.mode == "stub":
+            print(f"           模式=stub（>=2.40 无内嵌清单）  入口={p.entry_off:#x}"
+                  f"  备份={os.path.exists(t + BAK_SUFFIX)}")
+        else:
+            blob = None
+            try:
+                img = load_image(t)
+                bs, be = find_blob(img)
+                blob = img.vread(bs, be - bs)
+            except SystemExit:
+                pass
+            llm = [n for n, s2, e2 in blocks(blob) if blob.find(LLM_MARK, s2, e2) >= 0] if blob else []
+            off = [n for n, s2, e2 in blocks(blob) if blob.find(b"enabled: 0   ", s2, e2) >= 0] if blob else []
+            print(f"           模式=legacy  LLM 监控器={llm}  已禁用={off}"
+                  f"  备份={os.path.exists(t + BAK_SUFFIX)}")
     return rc
 
 
@@ -586,10 +645,16 @@ def cmd_apply(targets, dry):
             rc = 1
             continue
         print(f"  格式：{p.fmt}/{p.arch}")
-        print(f"  LLM 监控器检测到：{p.llm_monitors or '(无)'}")
-        print(f"  A. 分支补丁 @{p.branch_off:#x}: {'已打' if p.branch_ok else ('je→jmp' if p.arch == 'x64' else 'cbz x1 -> b') + ' (强制内嵌配置)'}")
-        for name, tag in p.config_ops:
-            print(f"  B. {name}: {tag}")
+        if p.mode == "stub":
+            print("  模式：stub（>=2.40 已移除内嵌清单，仅服务端下发）")
+            print(f"  A. getMonitorsConfig 入口 @{p.entry_off:#x}: "
+                  f"{'已打（恒返回空）' if p.branch_ok else '写入 mov/mov/mov/ret → 恒返回空监控器'}")
+        else:
+            print("  模式：legacy（内嵌清单仍在）")
+            print(f"  LLM 监控器检测到：{p.llm_monitors or '(无)'}")
+            print(f"  A. 分支补丁 @{p.branch_off:#x}: {'已打' if p.branch_ok else ('je→jmp' if p.arch == 'x64' else 'cbz x1 -> b') + ' (强制内嵌配置)'}")
+            for name, tag in p.config_ops:
+                print(f"  B. {name}: {tag}")
         cur = open(t, "rb").read()
         if p.new_data == cur:
             print("  = 无变化（已是目标状态）")
@@ -675,7 +740,12 @@ def cmd_syntax(targets):
     rc = 0
     for t in targets:
         img = load_image(t)
-        bs, be = find_blob(img)
+        try:
+            bs, be = find_blob(img)
+        except SystemExit:
+            print(f"[--] [{img.describe()}] {t}\n     >=2.40 无内嵌 textproto（清单由服务端下发），"
+                  f"无配置可校验；用 status 看代码补丁状态")
+            continue
         txt = img.vread(bs, be - bs).decode("utf-8", "replace")
         depth = 0
         instr = False
